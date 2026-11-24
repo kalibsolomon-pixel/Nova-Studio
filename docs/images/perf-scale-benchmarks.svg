@@ -1,0 +1,125 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="500" viewBox="0 0 1080 500" role="img" aria-label="Nova Studio 0.1.3 Native Performance at Scale and Vanilla Render Parity">
+  <defs>
+    <linearGradient id="hdrGrad3" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#7c6ef6"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="1080" height="500" rx="14" fill="#0d1117" stroke="#30363d" stroke-width="1"/>
+  <rect x="0" y="0" width="1080" height="4" rx="2" fill="url(#hdrGrad3)"/>
+
+  <!-- Header -->
+  <text x="32" y="42" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="20" font-weight="700">Nova Studio 0.1.3 — Native Performance at Scale &amp; Render Parity</text>
+  <text x="32" y="64" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13">Sub-second startup even on 10,000-asset packs, microsecond editing core, and verified Java 1.21.11 GUI icon accuracy</text>
+
+  <!-- LEFT PANEL: Pack Scaling Table/Bars -->
+  <rect x="32" y="86" width="510" height="370" rx="10" fill="#161b22" stroke="#30363d"/>
+  <text x="52" y="114" fill="#38bdf8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="700">Startup, Indexing &amp; Runtime Scaling (v0.1.3)</text>
+
+  <!-- Column headers -->
+  <text x="52" y="144" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600">METRIC</text>
+  <text x="275" y="144" text-anchor="end" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600">EMPTY</text>
+  <text x="395" y="144" text-anchor="end" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600">1,500 ASSETS</text>
+  <text x="518" y="144" text-anchor="end" fill="#38bdf8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700">10,000 ASSETS</text>
+  <line x1="52" y1="154" x2="522" y2="154" stroke="#30363d" stroke-width="1"/>
+
+  <!-- Rows -->
+  <g font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Liberation Mono', monospace" font-size="12.5">
+    <text x="52" y="182" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-weight="600">Window Visible</text>
+    <text x="275" y="182" text-anchor="end" fill="#e6edf3">467 ms</text>
+    <text x="395" y="182" text-anchor="end" fill="#e6edf3">521 ms</text>
+    <text x="518" y="182" text-anchor="end" fill="#34d399" font-weight="700">520 ms</text>
+    <line x1="52" y1="196" x2="522" y2="196" stroke="#21262d"/>
+
+    <text x="52" y="224" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-weight="600">Ready + First 3D Frame</text>
+    <text x="275" y="224" text-anchor="end" fill="#8b949e">—</text>
+    <text x="395" y="224" text-anchor="end" fill="#e6edf3">681 ms</text>
+    <text x="518" y="224" text-anchor="end" fill="#34d399" font-weight="700">686 ms</text>
+    <line x1="52" y1="238" x2="522" y2="238" stroke="#21262d"/>
+
+    <text x="52" y="266" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-weight="600">Pack Index Scan (p50)</text>
+    <text x="275" y="266" text-anchor="end" fill="#8b949e">—</text>
+    <text x="395" y="266" text-anchor="end" fill="#e6edf3">5.3 ms</text>
+    <text x="518" y="266" text-anchor="end" fill="#34d399" font-weight="700">25.0 ms</text>
+    <line x1="52" y1="280" x2="522" y2="280" stroke="#21262d"/>
+
+    <text x="52" y="308" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-weight="600">Thumbnail Throughput</text>
+    <text x="275" y="308" text-anchor="end" fill="#8b949e">—</text>
+    <text x="395" y="308" text-anchor="end" fill="#e6edf3">6,931 /s</text>
+    <text x="518" y="308" text-anchor="end" fill="#38bdf8" font-weight="700">8,623 /s</text>
+    <line x1="52" y1="322" x2="522" y2="322" stroke="#21262d"/>
+
+    <text x="52" y="350" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-weight="600">Settled Idle Working Set</text>
+    <text x="275" y="350" text-anchor="end" fill="#e6edf3">293 MiB</text>
+    <text x="395" y="350" text-anchor="end" fill="#e6edf3">349 MiB</text>
+    <text x="518" y="350" text-anchor="end" fill="#e6edf3" font-weight="700">363 MiB</text>
+    <line x1="52" y1="364" x2="522" y2="364" stroke="#21262d"/>
+
+    <text x="52" y="392" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-weight="600">Settled Idle CPU (1 core)</text>
+    <text x="275" y="392" text-anchor="end" fill="#34d399">0.00%</text>
+    <text x="395" y="392" text-anchor="end" fill="#34d399">0.00%</text>
+    <text x="518" y="392" text-anchor="end" fill="#34d399" font-weight="700">0.10%</text>
+    <line x1="52" y1="406" x2="522" y2="406" stroke="#21262d"/>
+
+    <text x="52" y="434" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-weight="600">Clean Window Shutdown</text>
+    <text x="275" y="434" text-anchor="end" fill="#e6edf3">139 ms</text>
+    <text x="395" y="434" text-anchor="end" fill="#e6edf3">153 ms</text>
+    <text x="518" y="434" text-anchor="end" fill="#e6edf3" font-weight="700">165 ms</text>
+  </g>
+
+  <!-- RIGHT TOP: Microsecond Interactive Core -->
+  <rect x="560" y="86" width="488" height="194" rx="10" fill="#161b22" stroke="#30363d"/>
+  <text x="580" y="114" fill="#7c6ef6" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="700">Interactive Engine Latencies (p50 median)</text>
+
+  <!-- Metric pills grid (2x3) -->
+  <rect x="580" y="130" width="142" height="62" rx="8" fill="#1c2330" stroke="#2b3548"/>
+  <text x="592" y="156" fill="#34d399" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Liberation Mono', monospace" font-size="18" font-weight="700">0.1 µs</text>
+  <text x="592" y="177" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5">Undo / Redo step</text>
+
+  <rect x="733" y="130" width="142" height="62" rx="8" fill="#1c2330" stroke="#2b3548"/>
+  <text x="745" y="156" fill="#34d399" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Liberation Mono', monospace" font-size="18" font-weight="700">0.9 µs</text>
+  <text x="745" y="177" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5">1-px brush command</text>
+
+  <rect x="886" y="130" width="142" height="62" rx="8" fill="#1c2330" stroke="#2b3548"/>
+  <text x="898" y="156" fill="#38bdf8" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Liberation Mono', monospace" font-size="18" font-weight="700">5.7 µs</text>
+  <text x="898" y="177" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5">16-layer 1024px stroke</text>
+
+  <rect x="580" y="204" width="142" height="62" rx="8" fill="#1c2330" stroke="#2b3548"/>
+  <text x="592" y="230" fill="#38bdf8" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Liberation Mono', monospace" font-size="18" font-weight="700">15 µs</text>
+  <text x="592" y="251" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5">3D GL render submit</text>
+
+  <rect x="733" y="204" width="142" height="62" rx="8" fill="#1c2330" stroke="#2b3548"/>
+  <text x="745" y="230" fill="#7c6ef6" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Liberation Mono', monospace" font-size="18" font-weight="700">34 µs</text>
+  <text x="745" y="251" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5">Model mesh build</text>
+
+  <rect x="886" y="204" width="142" height="62" rx="8" fill="#1c2330" stroke="#2b3548"/>
+  <text x="898" y="230" fill="#fbbf24" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Liberation Mono', monospace" font-size="18" font-weight="700">3.46 ms</text>
+  <text x="898" y="251" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5">Atomic 256px PNG save</text>
+
+  <!-- RIGHT BOTTOM: Vanilla 1.21.11 GUI Icon Parity -->
+  <rect x="560" y="294" width="488" height="162" rx="10" fill="#161b22" stroke="#30363d"/>
+  <text x="580" y="322" fill="#34d399" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="700">Java 1.21.11 Vanilla GUI Icon Parity (1,504 Items)</text>
+  <text x="580" y="341" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5">Pixel-verified against live Minecraft Java Edition 1.21.11 (glint off)</text>
+
+  <!-- Scale 1x -->
+  <text x="580" y="370" fill="#e6edf3" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Liberation Mono', monospace" font-size="12" font-weight="600">GUI 1×</text>
+  <rect x="640" y="358" width="290" height="14" rx="4" fill="#21262d"/>
+  <rect x="640" y="358" width="287.9" height="14" rx="4" fill="#34d399"/>
+  <text x="940" y="370" fill="#e6edf3" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Liberation Mono', monospace" font-size="12" font-weight="700">99.3% (1,493)</text>
+
+  <!-- Scale 2x -->
+  <text x="580" y="402" fill="#e6edf3" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Liberation Mono', monospace" font-size="12" font-weight="600">GUI 2×</text>
+  <rect x="640" y="390" width="290" height="14" rx="4" fill="#21262d"/>
+  <rect x="640" y="390" width="287.1" height="14" rx="4" fill="#34d399"/>
+  <text x="940" y="402" fill="#e6edf3" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Liberation Mono', monospace" font-size="12" font-weight="700">99.0% (1,489)</text>
+
+  <!-- Scale 3x -->
+  <text x="580" y="434" fill="#e6edf3" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Liberation Mono', monospace" font-size="12" font-weight="600">GUI 3×</text>
+  <rect x="640" y="422" width="290" height="14" rx="4" fill="#21262d"/>
+  <rect x="640" y="422" width="286.3" height="14" rx="4" fill="#38bdf8"/>
+  <text x="940" y="434" fill="#e6edf3" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Liberation Mono', monospace" font-size="12" font-weight="700">98.7% (1,485)</text>
+
+  <!-- Footer -->
+  <text x="32" y="482" fill="#8b949e" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Liberation Mono', monospace" font-size="11">Sources: live v0.1.3 benchmarks on i7-14700F / RX 9070 XT / Win11 x64 + tests/parity/vanilla-1.21.11-gui.json (1,505 definitions; air excluded)</text>
+</svg>

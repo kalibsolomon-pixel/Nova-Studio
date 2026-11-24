@@ -1,0 +1,192 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="606" viewBox="0 0 1080 606" role="img" aria-label="Nova Studio 0.1.0 vs 0.1.3 Performance Comparison">
+  <defs>
+    <linearGradient id="hdrGrad2" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#34d399"/>
+      <stop offset="50%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#7c6ef6"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="1080" height="606" rx="14" fill="#0d1117" stroke="#30363d" stroke-width="1"/>
+  <rect x="0" y="0" width="1080" height="4" rx="2" fill="url(#hdrGrad2)"/>
+
+  <!-- Header -->
+  <text x="32" y="42" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="20" font-weight="700">Latest Performance Comparison: Nova Studio 0.1.0 → 0.1.3</text>
+  <text x="32" y="64" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13">Measured improvements across binary size, idle memory, core editing speed, icon rebuilds, and MCP payload</text>
+
+  <!-- Legend -->
+  <rect x="812" y="30" width="12" height="12" rx="3" fill="#4b5563"/>
+  <text x="830" y="40" fill="#8b949e" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12">v0.1.0 baseline</text>
+  <rect x="936" y="30" width="12" height="12" rx="3" fill="#34d399"/>
+  <text x="954" y="40" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600">v0.1.3 latest</text>
+
+  <!-- PANEL A: Binary & Package Size -->
+  <rect x="32" y="86" width="498" height="222" rx="10" fill="#161b22" stroke="#30363d"/>
+  <text x="52" y="114" fill="#38bdf8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="700">Binary &amp; Distribution Footprint (lower is better)</text>
+  
+    <text x="52" y="144" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600">nova-studio.exe (Main App)</text>
+    <rect x="412" y="131" width="84" height="19" rx="9.5" fill="#0f2e26" stroke="#1f5c4a"/>
+    <text x="454" y="144" text-anchor="middle" fill="#34d399" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="700">-61.1%</text>
+
+    <text x="52" y="165" fill="#8b949e" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Liberation Mono', monospace" font-size="11">0.1.0</text>
+    <rect x="98" y="154" width="252.1" height="12" rx="3" fill="#4b5563"/>
+    <text x="358.1" y="164" fill="#8b949e" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Liberation Mono', monospace" font-size="11">18.01 MB</text>
+
+    <text x="52" y="184" fill="#e6edf3" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="600">0.1.3</text>
+    <rect x="98" y="173" width="98.1" height="12" rx="3" fill="#34d399"/>
+    <text x="204.1" y="183" fill="#e6edf3" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="700">7.01 MB</text>
+    
+  
+    <text x="52" y="204" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600">Windows Installer (.exe)</text>
+    <rect x="412" y="191" width="84" height="19" rx="9.5" fill="#0f2e26" stroke="#1f5c4a"/>
+    <text x="454" y="204" text-anchor="middle" fill="#34d399" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="700">-12.1%</text>
+
+    <text x="52" y="225" fill="#8b949e" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Liberation Mono', monospace" font-size="11">0.1.0</text>
+    <rect x="98" y="214" width="260.8" height="12" rx="3" fill="#4b5563"/>
+    <text x="366.8" y="224" fill="#8b949e" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Liberation Mono', monospace" font-size="11">79.17 MB</text>
+
+    <text x="52" y="244" fill="#e6edf3" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="600">0.1.3</text>
+    <rect x="98" y="233" width="229.3" height="12" rx="3" fill="#34d399"/>
+    <text x="335.3" y="243" fill="#e6edf3" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="700">69.62 MB</text>
+    
+  
+    <text x="52" y="264" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600">nova-mcp.exe (MCP Bridge)</text>
+    <rect x="412" y="251" width="84" height="19" rx="9.5" fill="#0f2e26" stroke="#1f5c4a"/>
+    <text x="454" y="264" text-anchor="middle" fill="#34d399" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="700">-22.8%</text>
+
+    <text x="52" y="285" fill="#8b949e" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Liberation Mono', monospace" font-size="11">0.1.0</text>
+    <rect x="98" y="274" width="221.2" height="12" rx="3" fill="#4b5563"/>
+    <text x="327.2" y="284" fill="#8b949e" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Liberation Mono', monospace" font-size="11">0.79 MB</text>
+
+    <text x="52" y="304" fill="#e6edf3" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="600">0.1.3</text>
+    <rect x="98" y="293" width="170.8" height="12" rx="3" fill="#34d399"/>
+    <text x="276.8" y="303" fill="#e6edf3" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="700">0.61 MB</text>
+    
+
+  <!-- PANEL B: Idle Working Set Memory -->
+  <rect x="550" y="86" width="498" height="222" rx="10" fill="#161b22" stroke="#30363d"/>
+  <text x="570" y="114" fill="#38bdf8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="700">Settled Idle Working Set RAM (lower is better)</text>
+  
+    <text x="570" y="144" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600">Empty Workspace</text>
+    <rect x="930" y="131" width="84" height="19" rx="9.5" fill="#0f2e26" stroke="#1f5c4a"/>
+    <text x="972" y="144" text-anchor="middle" fill="#34d399" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="700">-23.5%</text>
+
+    <text x="570" y="165" fill="#8b949e" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Liberation Mono', monospace" font-size="11">0.1.0</text>
+    <rect x="616" y="154" width="214.4" height="12" rx="3" fill="#4b5563"/>
+    <text x="838.4" y="164" fill="#8b949e" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Liberation Mono', monospace" font-size="11">382.9 MiB</text>
+
+    <text x="570" y="184" fill="#e6edf3" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="600">0.1.3</text>
+    <rect x="616" y="173" width="164.0" height="12" rx="3" fill="#34d399"/>
+    <text x="788.0" y="183" fill="#e6edf3" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="700">292.9 MiB</text>
+    
+  
+    <text x="570" y="204" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600">1,500-Asset Pack Open</text>
+    <rect x="930" y="191" width="84" height="19" rx="9.5" fill="#0f2e26" stroke="#1f5c4a"/>
+    <text x="972" y="204" text-anchor="middle" fill="#34d399" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="700">-20.6%</text>
+
+    <text x="570" y="225" fill="#8b949e" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Liberation Mono', monospace" font-size="11">0.1.0</text>
+    <rect x="616" y="214" width="246.1" height="12" rx="3" fill="#4b5563"/>
+    <text x="870.1" y="224" fill="#8b949e" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Liberation Mono', monospace" font-size="11">439.5 MiB</text>
+
+    <text x="570" y="244" fill="#e6edf3" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="600">0.1.3</text>
+    <rect x="616" y="233" width="195.5" height="12" rx="3" fill="#34d399"/>
+    <text x="819.5" y="243" fill="#e6edf3" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="700">349.1 MiB</text>
+    
+  
+    <text x="570" y="264" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600">10,000-Asset Pack Open</text>
+    <rect x="930" y="251" width="84" height="19" rx="9.5" fill="#0f2e26" stroke="#1f5c4a"/>
+    <text x="972" y="264" text-anchor="middle" fill="#34d399" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="700">-20.1%</text>
+
+    <text x="570" y="285" fill="#8b949e" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Liberation Mono', monospace" font-size="11">0.1.0</text>
+    <rect x="616" y="274" width="254.7" height="12" rx="3" fill="#4b5563"/>
+    <text x="878.7" y="284" fill="#8b949e" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Liberation Mono', monospace" font-size="11">454.8 MiB</text>
+
+    <text x="570" y="304" fill="#e6edf3" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="600">0.1.3</text>
+    <rect x="616" y="293" width="203.5" height="12" rx="3" fill="#34d399"/>
+    <text x="827.5" y="303" fill="#e6edf3" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="700">363.4 MiB</text>
+    
+
+  <!-- PANEL C: Core Editing & UI Rebuild Latency -->
+  <rect x="32" y="324" width="498" height="236" rx="10" fill="#161b22" stroke="#30363d"/>
+  <text x="52" y="352" fill="#7c6ef6" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="700">Core Editing, Rebuild &amp; Indexing Latency (lower is better)</text>
+  
+    <text x="52" y="382" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600">1-px Brush Command (p50)</text>
+    <rect x="412" y="369" width="84" height="19" rx="9.5" fill="#0f2e26" stroke="#1f5c4a"/>
+    <text x="454" y="382" text-anchor="middle" fill="#34d399" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="700">6.7× faster</text>
+
+    <text x="52" y="403" fill="#8b949e" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Liberation Mono', monospace" font-size="11">0.1.0</text>
+    <rect x="98" y="392" width="247.1" height="12" rx="3" fill="#4b5563"/>
+    <text x="353.1" y="402" fill="#8b949e" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Liberation Mono', monospace" font-size="11">6 µs</text>
+
+    <text x="52" y="422" fill="#e6edf3" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="600">0.1.3</text>
+    <rect x="98" y="411" width="37.1" height="12" rx="3" fill="#34d399"/>
+    <text x="143.1" y="421" fill="#e6edf3" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="700">0.9 µs</text>
+    
+  
+    <text x="52" y="442" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600">Explorer Icon Rebuild on Edit</text>
+    <rect x="412" y="429" width="84" height="19" rx="9.5" fill="#0f2e26" stroke="#1f5c4a"/>
+    <text x="454" y="442" text-anchor="middle" fill="#34d399" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="700">3.2× faster</text>
+
+    <text x="52" y="463" fill="#8b949e" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Liberation Mono', monospace" font-size="11">0.1.0</text>
+    <rect x="98" y="452" width="252.0" height="12" rx="3" fill="#4b5563"/>
+    <text x="358.0" y="462" fill="#8b949e" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Liberation Mono', monospace" font-size="11">31.5 ms</text>
+
+    <text x="52" y="482" fill="#e6edf3" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="600">0.1.3</text>
+    <rect x="98" y="471" width="78.4" height="12" rx="3" fill="#34d399"/>
+    <text x="184.4" y="481" fill="#e6edf3" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="700">9.8 ms</text>
+    
+  
+    <text x="52" y="502" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600">10,000-Asset Pack Index (p50)</text>
+    <rect x="412" y="489" width="84" height="19" rx="9.5" fill="#0f2e26" stroke="#1f5c4a"/>
+    <text x="454" y="502" text-anchor="middle" fill="#34d399" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="700">-10.6%</text>
+
+    <text x="52" y="523" fill="#8b949e" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Liberation Mono', monospace" font-size="11">0.1.0</text>
+    <rect x="98" y="512" width="244.1" height="12" rx="3" fill="#4b5563"/>
+    <text x="350.1" y="522" fill="#8b949e" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Liberation Mono', monospace" font-size="11">27.9 ms</text>
+
+    <text x="52" y="542" fill="#e6edf3" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="600">0.1.3</text>
+    <rect x="98" y="531" width="218.8" height="12" rx="3" fill="#34d399"/>
+    <text x="324.8" y="541" fill="#e6edf3" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="700">25 ms</text>
+    
+
+  <!-- PANEL D: MCP Efficiency & Parallel Batch Scaling -->
+  <rect x="550" y="324" width="498" height="236" rx="10" fill="#161b22" stroke="#30363d"/>
+  <text x="570" y="352" fill="#7c6ef6" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="700">MCP Payload &amp; 4-Worker Batch Throughput</text>
+  
+    <text x="570" y="382" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600">MCP tools/list Schema Payload</text>
+    <rect x="930" y="369" width="84" height="19" rx="9.5" fill="#0f2e26" stroke="#1f5c4a"/>
+    <text x="972" y="382" text-anchor="middle" fill="#34d399" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="700">-36.4%</text>
+
+    <text x="570" y="403" fill="#8b949e" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Liberation Mono', monospace" font-size="11">0.1.0</text>
+    <rect x="616" y="392" width="251.0" height="12" rx="3" fill="#4b5563"/>
+    <text x="875.0" y="402" fill="#8b949e" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Liberation Mono', monospace" font-size="11">121 KB</text>
+
+    <text x="570" y="422" fill="#e6edf3" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="600">0.1.3</text>
+    <rect x="616" y="411" width="159.7" height="12" rx="3" fill="#34d399"/>
+    <text x="783.7" y="421" fill="#e6edf3" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="700">77 KB</text>
+    
+
+  <!-- Parallel Batch Scaling (1 worker vs 4 workers in 0.1.3) -->
+  <text x="570" y="442" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600">Batch 64×64 (200 files, 3 ops)</text>
+  <rect x="930" y="429" width="84" height="19" rx="9.5" fill="#0f2e26" stroke="#1f5c4a"/>
+  <text x="972" y="442" text-anchor="middle" fill="#34d399" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="700">3.72× scale</text>
+  <text x="570" y="463" fill="#8b949e" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Liberation Mono', monospace" font-size="11">1 thr</text>
+  <rect x="616" y="452" width="75.3" height="12" rx="3" fill="#4b5563"/>
+  <text x="699" y="462" fill="#8b949e" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Liberation Mono', monospace" font-size="11">221 files/s</text>
+  <text x="570" y="482" fill="#e6edf3" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="600">4 thr</text>
+  <rect x="616" y="471" width="280.0" height="12" rx="3" fill="#38bdf8"/>
+  <text x="904" y="481" fill="#e6edf3" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="700">822 files/s</text>
+
+  <text x="570" y="504" fill="#e6edf3" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600">Batch 1024×1024 (24 HD files, 3 ops)</text>
+  <rect x="930" y="491" width="84" height="19" rx="9.5" fill="#0f2e26" stroke="#1f5c4a"/>
+  <text x="972" y="504" text-anchor="middle" fill="#34d399" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="700">3.75× scale</text>
+  <text x="570" y="525" fill="#8b949e" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Liberation Mono', monospace" font-size="11">1 thr</text>
+  <rect x="616" y="514" width="74.6" height="12" rx="3" fill="#4b5563"/>
+  <text x="698" y="524" fill="#8b949e" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Liberation Mono', monospace" font-size="11">3.2 files/s</text>
+  <text x="570" y="541" fill="#e6edf3" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="600">4 thr</text>
+  <rect x="616" y="530" width="280.0" height="12" rx="3" fill="#38bdf8"/>
+  <text x="904" y="540" fill="#e6edf3" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Liberation Mono', monospace" font-size="11" font-weight="700">12.1 files/s</text>
+
+  <!-- Footer -->
+  <text x="32" y="586" fill="#8b949e" font-family="'Cascadia Code', 'JetBrains Mono', Consolas, 'Liberation Mono', monospace" font-size="11">Measured on Windows 11 x64 · Intel Core i7-14700F · AMD Radeon RX 9070 XT · 32 GB RAM · Alternating isolated runs, warm OS cache (GCC/MinGW UCRT64 release builds)</text>
+</svg>
