@@ -178,12 +178,16 @@ QString extractZip(const QString &zipPath, const QString &destination,
         }
         if (info.size > maxJdkEntryBytes || (total += info.size) > maxJdkTotalBytes)
             return "The JDK archive is larger than expected";
-        QDir().mkpath(QFileInfo(out).absolutePath());
+        if (!QDir().mkpath(QFileInfo(out).absolutePath()))
+            return "Could not create a JDK folder for " + relative;
         const auto bytes = zip.fileData(name);
         QFile file(out);
         if (bytes.size() != info.size || !file.open(QIODevice::WriteOnly | QIODevice::NewOnly) ||
-            file.write(bytes) != bytes.size())
+            file.write(bytes) != bytes.size() || !file.flush())
             return "Could not extract " + relative;
+        file.close();
+        if (file.error() != QFileDevice::NoError)
+            return "Could not finish writing " + relative + ": " + file.errorString();
     }
     return {};
 }

@@ -13,6 +13,7 @@
 #include <QImageWriter>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QRegularExpression>
 #include <QSet>
 #include <QThread>
 #include <mutex>
@@ -115,9 +116,13 @@ bool safeOutputPath(const Output &output, const QString &relative, int index, QS
         QDir::isAbsolutePath(expanded) || QDir::cleanPath(expanded) != expanded)
         return fail(error, "Output pattern produced an unsafe path: " + expanded);
     static const QString reserved = "<>\"|?*";
+    // Win32 device names are unusable as files even with an extension ("con.png").
+    static const QRegularExpression device(R"(^(con|prn|aux|nul|(com|lpt)[1-9])$)",
+                                           QRegularExpression::CaseInsensitiveOption);
     for (const auto &part : expanded.split('/')) {
         if (part.isEmpty() || part == "." || part == ".." || part.size() > 200 || part.endsWith('.') ||
-            part.endsWith(' ') || part.compare(".nova", Qt::CaseInsensitive) == 0)
+            part.endsWith(' ') || part.compare(".nova", Qt::CaseInsensitive) == 0 ||
+            device.match(part.section('.', 0, 0).trimmed()).hasMatch())
             return fail(error, "Output pattern produced an unsafe path component: " + part);
         for (auto ch : part)
             if (ch.unicode() < 32 || reserved.contains(ch))
@@ -352,8 +357,13 @@ Report execute(const Pipeline &pipeline, Plan &plan, const Output &output, const
                 }
                 // Recoverable originals: the backup is written before the source is replaced.
                 if (bytes.isEmpty() || !makeDirectory(QFileInfo(item.backup).absolutePath()) ||
-                    !atomicWrite(item.backup, bytes, Revision::read(item.backup), &error) ||
-                    !atomicWrite(item.source, png, before, &error)) {
+                    !atomicWrite(item.backup, bytes, Revision::read(item.backup), &error)) {
+                    finish(Item::Status::Failed, error.isEmpty() ? QString("Backup or replacement failed") : error);
+                    continue;
+                }
+                if (!atomicWrite(item.source, png, before, &error)) {
+                    // The source is unchanged, so drop the new backup: a retry would otherwise report a Conflict.
+                    QFile::remove(item.backup);
                     finish(Item::Status::Failed, error.isEmpty() ? QString("Backup or replacement failed") : error);
                     continue;
                 }

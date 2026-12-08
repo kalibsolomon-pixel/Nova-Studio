@@ -51,7 +51,7 @@ static AssetIdentity fromInfo(const QString &root, const QString &relative, cons
 AssetIdentity AssetIdentity::fromPath(const QString &root, const QString &relative) {
     return fromInfo(root, relative, QFileInfo(QDir(root).filePath(relative)));
 }
-Index Index::scan(const QString &root, const std::shared_ptr<std::atomic_bool> &cancel) {
+Index Index::scan(const QString &root, const std::shared_ptr<std::atomic_bool> &cancel, int baseDepth) {
     Index index;
     if (!QFileInfo(root).isDir() || !QFileInfo(root).isReadable()) {
         index.error = "Project directory is missing or inaccessible";
@@ -78,7 +78,7 @@ Index Index::scan(const QString &root, const std::shared_ptr<std::atomic_bool> &
                 return index;
             }
             auto child = directory.isEmpty() ? info.fileName() : directory + '/' + info.fileName();
-            if (child.count('/') > 32)
+            if (child.count('/') + baseDepth > 32)
                 continue;
             if (info.isDir()) {
                 index.directories[directory].append(child);
@@ -174,7 +174,7 @@ Index Index::refresh(const QString &root, const Index &previous, const QStringLi
         if (info.isSymLink() || !info.exists())
             continue;
         if (info.isDir()) {
-            auto subtree = scan(info.absoluteFilePath(), cancel);
+            auto subtree = scan(info.absoluteFilePath(), cancel, int(path.count('/') + 1));
             if (!subtree.error.isEmpty()) {
                 result.error = subtree.error;
                 return result;

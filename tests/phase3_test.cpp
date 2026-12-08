@@ -318,13 +318,32 @@ class Phase3Tests : public QObject {
         file.close();
         const auto before = QFileInfo(file).size();
         qWarning().noquote() << QString(1024, 'y');
-        QCOMPARE(QFileInfo(file).size(), before); // oversized message is refused
+        // A message that would pass the limit rotates the log instead of being dropped.
+        QFile previous(tmp.path() + "/studio-previous.log");
+        QCOMPARE(QFileInfo(previous).size(), before);
+        QVERIFY(QFileInfo(file).size() > 1024);
         qWarning("small test message");
         QVERIFY(QFileInfo(file).size() <= limit);
         QVERIFY(file.open(QIODevice::ReadOnly));
+        auto current = file.readAll(); file.close();
+        QVERIFY(current.contains(QByteArray(1024, 'y')));
+        QVERIFY(current.contains("small test message"));
+        // A second rotation replaces the earlier previous log.
+        QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Append));
+        const auto second = QByteArray(int(limit - 128 - current.size()), 'x');
+        QCOMPARE(file.write(second), qint64(second.size()));
+        file.close();
+        qWarning().noquote() << QString(1024, 'w');
+        QCOMPARE(QFileInfo(previous).size(), limit - 128);
+        QVERIFY(QFileInfo(file).size() < 4096);
+        // Restarting also rotates a log that is already half full.
+        QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Append));
+        const auto half = QByteArray(int(limit / 2), 'z');
+        QCOMPARE(file.write(half), qint64(half.size()));
+        file.close();
+        QVERIFY(file.open(QIODevice::ReadOnly));
         const auto expected = file.readAll(); file.close();
         QVERIFY(diagnostics::start(tmp.path()));
-        QFile previous(tmp.path() + "/studio-previous.log");
         QVERIFY(previous.open(QIODevice::ReadOnly));
         QCOMPARE(previous.readAll(), expected);
         QVERIFY(QFileInfo(diagnostics::logPath()).size() < 4096);

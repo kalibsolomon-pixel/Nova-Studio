@@ -6,11 +6,24 @@
 #include <QFileInfo>
 #include <QJsonDocument>
 #include <QScopedValueRollback>
+#include <QSet>
 #include <QtConcurrent>
 #include <utility>
 #include <qt_windows.h>
 
 namespace nova::mcp {
+bool readOnlyTool(const QString &tool) {
+    // An allowlist: a tool added later is a mutation until it is listed here.
+    static const QSet<QString> readOnlyTools{
+        "nova.project.info", "nova.assets.list", "nova.asset.inspect", "nova.texture.inspect",
+        "nova.animation.inspect", "nova.model.inspect", "nova.pack.validate", "nova.assets.context",
+        "nova.assets.inspect_batch", "nova.workflow.prepare", "nova.workflow.validate_changes",
+        "nova.workflow.plan", "nova.edit.capabilities", "nova.edit.preview", "nova.asset.create_preview",
+        "nova.asset.preview_image", "nova.guide.list", "nova.guide.get", "nova.drafts.list",
+        "nova.vanilla.list", "nova.vanilla.texture", "nova.asset.relationships", "nova.texture.read",
+        "nova.texture.analyze"};
+    return readOnlyTools.contains(tool);
+}
 Service::Service(std::function<bool(Snapshot &, const QString &)> provider, QObject *parent)
     : QObject(parent), snapshot(std::move(provider)) {
     server.setSocketOptions(QLocalServer::UserAccessOption);
@@ -650,11 +663,8 @@ void Service::dispatch(const Request &request) {
         request.tool == "nova.asset.create_preview";
     const bool prepare = request.tool == "nova.workflow.prepare";
     const bool validate = request.tool == "nova.workflow.validate_changes";
-    const bool mutation = execute || bulk || save || request.tool == "nova.asset.create" || request.tool == "nova.asset.open" ||
-        request.tool == "nova.asset.close" ||
-        request.tool == "nova.pack.bootstrap" || request.tool.endsWith(".edit") ||
-        !compactTextureCommand(request.tool).isEmpty() ||
-        (request.tool.startsWith("nova.edit.") && !capability && !preview);
+    // Anything not explicitly read-only needs editing permission. Adopt is gated below without being a mutation.
+    const bool mutation = !adopt && !readOnlyTool(request.tool);
     if ((mutation || adopt) && !editing)
         return reject("permission_denied", save || adopt
             ? "This connection has read-only access. Saving and adopting documents need the user to choose "

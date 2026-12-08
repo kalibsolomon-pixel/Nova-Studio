@@ -38,9 +38,10 @@ SyncOutcome syncTestPack(const QString &projectRoot, const QString &packName,
                          const std::function<void()> &beforeSwap = {});
 
 // options.txt: enables "file/<folder>" in resourcePacks, preserving every
-// other line. Used only for Nova's own isolated test game directory.
+// other line. Used only for Nova's own isolated test game directory. An
+// unparseable resourcePacks line returns an empty result and sets *error.
 QByteArray mergeResourcePackOption(const QByteArray &options, const QString &folderName,
-                                   bool *changed = nullptr);
+                                   bool *changed = nullptr, QString *error = nullptr);
 bool enableTestPackOption(const QString &gameDirectory, const QString &folderName,
                           QString *error = nullptr);
 

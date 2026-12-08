@@ -657,11 +657,24 @@ void Cube::paintGL() {
             document->dirty = {};
         } else if (playbackPreview.isNull() && !document->dirty.isEmpty()) {
             auto r = document->dirty.intersected(document->image.rect());
-            auto patch = document->image.copy(r);
-            glTexSubImage2D(GL_TEXTURE_2D, 0, r.x(), r.y(), r.width(), r.height(), GL_RGBA,
-                            GL_UNSIGNED_BYTE, patch.constBits());
-            metrics->count("partial_uploads", 1);
-            metrics->count("upload_bytes", patch.sizeInBytes());
+            const auto &image = document->image;
+            // Unpack the patch in place when the context supports a row length (desktop GL, ES 3).
+            const bool inPlace = !r.isEmpty() && image.format() == QImage::Format_RGBA8888 &&
+                                 (!context()->isOpenGLES() || context()->format().majorVersion() >= 3);
+            if (inPlace) {
+                glPixelStorei(GL_UNPACK_ROW_LENGTH, int(image.bytesPerLine() / 4));
+                glTexSubImage2D(GL_TEXTURE_2D, 0, r.x(), r.y(), r.width(), r.height(), GL_RGBA,
+                                GL_UNSIGNED_BYTE, image.constScanLine(r.y()) + r.x() * 4);
+                glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+                metrics->count("partial_uploads", 1);
+                metrics->count("upload_bytes", qint64(r.width()) * r.height() * 4);
+            } else {
+                auto patch = image.copy(r);
+                glTexSubImage2D(GL_TEXTURE_2D, 0, r.x(), r.y(), r.width(), r.height(), GL_RGBA,
+                                GL_UNSIGNED_BYTE, patch.constBits());
+                metrics->count("partial_uploads", 1);
+                metrics->count("upload_bytes", patch.sizeInBytes());
+            }
             document->dirty = {};
         }
     }

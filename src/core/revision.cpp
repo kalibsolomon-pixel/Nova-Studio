@@ -208,6 +208,7 @@ bool writeAndPublish(const QString &path, const Revision *expected,
     const DWORD flags =
         MOVEFILE_WRITE_THROUGH | (expected && !expected->exists ? 0 : MOVEFILE_REPLACE_EXISTING);
     int waited = 0, unexplained = 0;
+    Revision seen;
     bool posix = true;
     diagnostics.posixRename = true;
     for (int attempt = 0;; ++attempt) {
@@ -218,7 +219,13 @@ bool writeAndPublish(const QString &path, const Revision *expected,
             return fail(error, "External file conflict: destination changed while preparing the save");
         }
         if (expected) {
-            const auto now = Revision::read(path);
+            // A retry hashes the destination again only when its size or timestamp moved since the last read.
+            const QFileInfo stat(path);
+            const auto now = seen.exists && seen.readable && stat.exists() && stat.size() == seen.size &&
+                                     stat.lastModified().toMSecsSinceEpoch() == seen.modified
+                                 ? seen
+                                 : Revision::read(path);
+            seen = now;
             // An exclusive reader makes the destination briefly unreadable; that is
             // contention, not a change. Different bytes are always a conflict.
             if (now.exists && !now.readable && expected->exists && canWait) {

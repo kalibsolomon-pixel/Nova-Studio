@@ -346,7 +346,7 @@ QImage colorMask(const QImage &source, QPoint seed, int tolerance, Distance metr
     const QRgb ref = image.pixel(seed);
     const int w = image.width(), h = image.height();
     auto matches = [&](int x, int y) {
-        return colorMatches(image.pixel(x, y), ref, tolerance, metric, includeAlpha);
+        return colorMatches(rgbaAt(image.constScanLine(y), x), ref, tolerance, metric, includeAlpha);
     };
     if (!contiguous) {
         for (int y = 0; y < h; ++y)
@@ -399,8 +399,9 @@ QImage universalFillMask(const QImage &source, QPoint seed, int tolerance) {
     const QRgb ref = image.pixel(seed);
     for (int y = 0; y < image.height(); ++y) {
         auto row = m.scanLine(y);
+        const auto pixels = image.constScanLine(y);
         for (int x = 0; x < image.width(); ++x)
-            if (universalFillMatches(image.pixel(x, y), ref, tolerance))
+            if (universalFillMatches(rgbaAt(pixels, x), ref, tolerance))
                 row[x] = 255;
     }
     return m;
@@ -441,19 +442,22 @@ QImage maskAlpha(const QImage &overlay, const QImage &mask) {
 }
 QImage paintCoverage(const QImage &target, const QImage &coverage, QRgb color, int opacity,
                      bool erase, const QImage *selection) {
-    QImage out = target.convertToFormat(QImage::Format_RGBA8888).copy();
+    QImage out = target.convertToFormat(QImage::Format_RGBA8888); // scanLine() detaches it from the target
+    const int strength = std::clamp(opacity, 0, 255);
     for (int y = 0; y < out.height(); ++y) {
         auto m = coverage.constScanLine(y);
+        const uchar *clip = selection && !selection->isNull() ? selection->constScanLine(y) : nullptr;
+        auto row = out.scanLine(y);
         for (int x = 0; x < out.width(); ++x) {
-            const int k = m[x] * maskValue(selection, x, y) / 255 * std::clamp(opacity, 0, 255) / 255;
+            const int k = m[x] * (clip ? clip[x] : 255) / 255 * strength / 255;
             if (!k)
                 continue;
-            const QRgb before = out.pixel(x, y);
+            const QRgb before = rgbaAt(row, x);
             if (erase) {
                 const int a = qAlpha(before) * (255 - k) / 255;
-                out.setPixel(x, y, a ? qRgba(qRed(before), qGreen(before), qBlue(before), a) : 0);
+                setRgbaAt(row, x, a ? qRgba(qRed(before), qGreen(before), qBlue(before), a) : 0);
             } else {
-                out.setPixel(x, y, k >= 255 ? color : blend(before, color, k));
+                setRgbaAt(row, x, k >= 255 ? color : blend(before, color, k));
             }
         }
     }
@@ -870,12 +874,14 @@ SeamReport seamReport(const QImage &image) {
 std::vector<QRgb> extractPalette(const QImage &source, int maximum) {
     const auto image = source.convertToFormat(QImage::Format_RGBA8888);
     QHash<QRgb, int> counts;
-    for (int y = 0; y < image.height(); ++y)
+    for (int y = 0; y < image.height(); ++y) {
+        const auto row = image.constScanLine(y);
         for (int x = 0; x < image.width(); ++x) {
-            const QRgb c = image.pixel(x, y);
+            const QRgb c = rgbaAt(row, x);
             if (qAlpha(c))
                 ++counts[c | 0xff000000u];
         }
+    }
     std::vector<std::pair<QRgb, int>> sorted(counts.keyValueBegin(), counts.keyValueEnd());
     std::sort(sorted.begin(), sorted.end(), [](auto a, auto b) {
         return a.second != b.second ? a.second > b.second : a.first < b.first;
@@ -890,10 +896,12 @@ std::vector<QRgb> extractPalette(const QImage &source, int maximum) {
 std::vector<QRgb> medianCut(const QImage &source, int colors) {
     const auto image = source.convertToFormat(QImage::Format_RGBA8888);
     std::vector<QRgb> pixels;
-    for (int y = 0; y < image.height(); ++y)
+    for (int y = 0; y < image.height(); ++y) {
+        const auto row = image.constScanLine(y);
         for (int x = 0; x < image.width(); ++x)
-            if (qAlpha(image.pixel(x, y)))
-                pixels.push_back(image.pixel(x, y) | 0xff000000u);
+            if (const QRgb c = rgbaAt(row, x); qAlpha(c))
+                pixels.push_back(c | 0xff000000u);
+    }
     if (pixels.empty())
         return {};
     std::sort(pixels.begin(), pixels.end());

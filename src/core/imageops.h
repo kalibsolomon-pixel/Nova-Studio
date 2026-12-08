@@ -59,6 +59,15 @@ int colorDistance(QRgb a, QRgb b, Distance metric);
 // Fully transparent pixels compare equal regardless of hidden RGB values.
 bool colorMatches(QRgb candidate, QRgb reference, int tolerance, Distance metric,
                   bool includeAlpha);
+// Format_RGBA8888 pixels through a scan line, with the values QImage::pixel()/setPixel() give.
+inline QRgb rgbaAt(const uchar *row, int x) {
+    const uchar *p = row + x * 4;
+    return qRgba(p[0], p[1], p[2], p[3]);
+}
+inline void setRgbaAt(uchar *row, int x, QRgb color) {
+    uchar *p = row + x * 4;
+    p[0] = uchar(qRed(color)), p[1] = uchar(qGreen(color)), p[2] = uchar(qBlue(color)), p[3] = uchar(qAlpha(color));
+}
 QRgb blend(QRgb destination, QRgb source, int coverage); // straight-alpha source-over
 QRgb nearest(QRgb c, const std::vector<QRgb> &palette, Distance metric = Distance::Perceptual);
 QString colorName(QRgb c);           // "#AARRGGBB"

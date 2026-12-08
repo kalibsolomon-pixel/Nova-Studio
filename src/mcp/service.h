@@ -10,6 +10,9 @@
 #include <functional>
 
 namespace nova::mcp {
+// True only for tools that never change the project or an open document. Everything else,
+// including a tool not listed anywhere, needs editing permission.
+bool readOnlyTool(const QString &tool);
 struct ReviewStage {
     QString path, assetId, state = "Pending", revision;
     QStringList operations;

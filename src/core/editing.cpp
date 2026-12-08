@@ -130,7 +130,7 @@ bool Document::stroke(QUuid id, QPoint a, QPoint b, const StrokeStyle &style, QS
         return failWith(error, "Invalid drawing coordinates or closed document");
     if (style.brush.size < 1 || style.brush.size > ops::Brush::MaxSize || style.brush.opacity < 0 ||
         style.brush.opacity > 255 || style.brush.height < 0 || style.brush.height > ops::Brush::MaxSize)
-        return failWith(error, "Brush size must be 1â€“256 and opacity 0â€“255");
+        return failWith(error, "Brush size must be 1-256 and opacity 0-255");
     // A different layer or style starts a new transaction (and coverage map).
     QByteArray key;
     {
@@ -552,7 +552,7 @@ bool Document::applyDocumentOperation(ops::Spec spec, QString *error, const ops:
     }
     const QSize size = ops::outputSize(spec, image.size());
     if (size.isEmpty() || size.width() > MaxDimension || size.height() > MaxDimension)
-        return failWith(error, "Result must be 1â€“4096 pixels per side");
+        return failWith(error, "Result must be 1-4096 pixels per side");
     if ((qint64(stack.size()) + 1) * size.width() * size.height() * 4 > PixelLimit)
         return failWith(error, "Result exceeds the 128 MiB document pixel budget");
     std::vector<Patch> patches;
@@ -606,12 +606,15 @@ bool Document::commitFloating(QUuid id, const QImage &floating, const QImage *li
         ok = addLayerWithPixels(label, floating.convertToFormat(QImage::Format_RGBA8888), {}, error);
     } else if (ok) {
         const QImage source = floating.convertToFormat(QImage::Format_RGBA8888);
-        for (int y = 0; y < base.height(); ++y)
+        for (int y = 0; y < base.height(); ++y) {
+            auto row = base.scanLine(y);
+            const auto from = source.constScanLine(y);
             for (int x = 0; x < base.width(); ++x) {
-                const QRgb s = source.pixel(x, y);
+                const QRgb s = ops::rgbaAt(from, x);
                 if (qAlpha(s))
-                    base.setPixel(x, y, ops::blend(base.pixel(x, y), s, 255));
+                    ops::setRgbaAt(row, x, ops::blend(ops::rgbaAt(row, x), s, 255));
             }
+        }
         ok = replaceLayerPixels(id, base, label, error);
     }
     if (ok && newSelection)
@@ -655,15 +658,18 @@ bool Document::clearSelected(QUuid id, QString *error) {
     if (!target)
         return failWith(error, "Layer identity is not present");
     QImage out = target->pixels.copy();
-    for (int y = 0; y < out.height(); ++y)
+    for (int y = 0; y < out.height(); ++y) {
+        auto row = out.scanLine(y);
+        const uchar *clip = !selectionMask.isNull() ? selectionMask.constScanLine(y) : nullptr;
         for (int x = 0; x < out.width(); ++x) {
-            const int m = ops::maskValue(&selectionMask, x, y);
+            const int m = clip ? clip[x] : 255;
             if (!m)
                 continue;
-            const QRgb c = out.pixel(x, y);
+            const QRgb c = ops::rgbaAt(row, x);
             const int a = qAlpha(c) * (255 - m) / 255;
-            out.setPixel(x, y, a ? qRgba(qRed(c), qGreen(c), qBlue(c), a) : 0);
+            ops::setRgbaAt(row, x, a ? qRgba(qRed(c), qGreen(c), qBlue(c), a) : 0);
         }
+    }
     return replaceLayerPixels(id, out, "Clear", error);
 }
 bool Document::mergeDown(QUuid id, QString *error) {
@@ -676,14 +682,19 @@ bool Document::mergeDown(QUuid id, QString *error) {
     const auto top = *upper, bottom = stack[size_t(index - 1)];
     if (!bottom.visible)
         return failWith(error, "Show the layer below before merging");
-    QImage merged = bottom.pixels.copy();
-    if (top.visible && top.opacity)
-        for (int y = 0; y < merged.height(); ++y)
+    QImage merged = bottom.pixels.convertToFormat(QImage::Format_RGBA8888).copy();
+    if (top.visible && top.opacity) {
+        const QImage upperPixels = top.pixels.convertToFormat(QImage::Format_RGBA8888);
+        for (int y = 0; y < merged.height(); ++y) {
+            auto row = merged.scanLine(y);
+            const auto from = upperPixels.constScanLine(y);
             for (int x = 0; x < merged.width(); ++x) {
-                const QRgb s = top.pixels.pixel(x, y);
+                const QRgb s = ops::rgbaAt(from, x);
                 if (qAlpha(s))
-                    merged.setPixel(x, y, ops::blend(merged.pixel(x, y), s, top.opacity));
+                    ops::setRgbaAt(row, x, ops::blend(ops::rgbaAt(row, x), s, top.opacity));
             }
+        }
+    }
     beginCompound("Merge Down");
     bool ok = replaceLayerPixels(bottom.id, merged, "Merge Down", error) &&
               editLayer({LayerCommand::Delete, top.id}, error) &&

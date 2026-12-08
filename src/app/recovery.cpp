@@ -65,8 +65,10 @@ bool RecoveryStore::writeDocument(const Document &doc, const QString &project,
             *error = "Recovery folder is inaccessible";
         return false;
     }
-    auto ok = atomicWriteStream(
-        pathFor(doc.id()), Revision::read(pathFor(doc.id())),
+    // Snapshots are private to this store and the lifecycle mutex serialises writers, so there is
+    // no external revision to check.
+    auto ok = atomicReplace(
+        pathFor(doc.id()),
         [&](QIODevice &file) {
             HashWriter writer(file);
             QDataStream stream(&writer);
@@ -106,8 +108,8 @@ bool RecoveryStore::write(QUuid id, const QString &path, const QString &project,
             *error = "Recovery folder is inaccessible";
         return false;
     }
-    auto result = atomicWriteStream(
-        pathFor(id), Revision::read(pathFor(id)),
+    auto result = atomicReplace(
+        pathFor(id),
         [&](QIODevice &file) {
             HashWriter writer(file);
             QDataStream stream(&writer);
@@ -124,6 +126,45 @@ bool RecoveryStore::write(QUuid id, const QString &path, const QString &project,
     }
     return result;
 }
+// Lists a snapshot without reading its payload (up to 120 MiB): the header fields are parsed and the
+// image is skipped, with only the PNG header read to check its size. The checksum is not verified
+// here; load() verifies it before anything is restored.
+static void readHeader(QFile &input, RecoveryEntry &e) {
+    const qint64 end = input.size() - 32;
+    QDataStream stream(&input);
+    stream.setVersion(QDataStream::Qt_6_0);
+    quint32 magic = 0, schema = 0, length = 0;
+    QUuid embedded;
+    stream >> magic >> schema >> embedded >> e.path >> e.project >> e.timestamp >> e.original.exists >>
+        e.original.readable >> e.original.size >> e.original.modified >> e.original.hash >> length;
+    const qint64 payload = input.pos(), size = length == 0xFFFFFFFFu ? 0 : qint64(length);
+    bool valid = end > 0 && stream.status() == QDataStream::Ok && magic == 0x4e565232 &&
+                 (schema == 1 || schema == 2) && embedded == e.id && !e.id.isNull() &&
+                 size <= (schema == 1 ? 64LL : 120LL) * 1024 * 1024 && payload + size <= end;
+    if (valid && schema == 1) {
+        // PNG signature, then the IHDR chunk: length, "IHDR", width and height (big endian).
+        input.seek(payload);
+        const auto head = input.read(24);
+        const auto dimension = [&](int at) {
+            return (quint32(quint8(head[at])) << 24) | (quint32(quint8(head[at + 1])) << 16) |
+                   (quint32(quint8(head[at + 2])) << 8) | quint32(quint8(head[at + 3]));
+        };
+        if (size < 24 || head.size() != 24 || head.mid(1, 3) != "PNG" || head.mid(12, 4) != "IHDR" ||
+            !dimension(16) || !dimension(20) || dimension(16) > 4096 || dimension(20) > 4096) {
+            e.error = "Recovery image dimensions are invalid";
+            return;
+        }
+    }
+    if (valid) {
+        valid = input.seek(payload + size);
+        if (valid && schema == 2)
+            stream >> e.nativeFile >> e.nativeRevision.exists >> e.nativeRevision.readable >>
+                e.nativeRevision.size >> e.nativeRevision.modified >> e.nativeRevision.hash;
+        valid = valid && stream.status() == QDataStream::Ok && input.pos() == end;
+    }
+    if (!valid)
+        e.error = "Unsupported or corrupt recovery data";
+}
 static RecoveryEntry readEntry(const QFileInfo &file, bool decode) {
     RecoveryEntry e;
     e.file = file.absoluteFilePath();
@@ -131,6 +172,13 @@ static RecoveryEntry readEntry(const QFileInfo &file, bool decode) {
     QFile input(e.file);
     if (file.isSymLink() || file.size() > 121LL * 1024 * 1024 || !input.open(QIODevice::ReadOnly)) {
         e.error = "Unreadable or oversized snapshot";
+        return e;
+    }
+    if (!decode) {
+        if (input.size() < 32)
+            e.error = "Recovery checksum failed";
+        else
+            readHeader(input, e);
         return e;
     }
     auto bytes = input.readAll();

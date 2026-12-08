@@ -38,6 +38,20 @@ class AnimationTimingTest : public QObject {
         QCOMPARE(controller.positionMilliseconds(), 0.0);
         QCOMPARE(doc->image.pixelColor(0, 0), QColor(Qt::red));
     }
+    void playAfterNonLoopingEndRestarts() {
+        auto doc = document(); PlaybackController controller; controller.setDocument(doc);
+        controller.setLoop(false); controller.setSpeed(8);
+        QSignalSpy frames(&controller, &PlaybackController::displayed);
+        controller.play();
+        QTRY_VERIFY(!controller.timerActive()); // paused at the end of the 550 ms sequence
+        QVERIFY(controller.positionMilliseconds() >= 550);
+        frames.clear();
+        controller.play();
+        QVERIFY(controller.timerActive());
+        QVERIFY(controller.positionMilliseconds() < 550);
+        QVERIFY(!frames.isEmpty());
+        QCOMPARE(frames.first().at(1).toInt(), 0);
+    }
     void interpolationBlendsRgbaWithoutEditingSources() {
         QImage a(1, 1, QImage::Format_RGBA8888), b(a.size(), a.format());
         a.setPixelColor(0, 0, QColor(200, 0, 0, 50)); b.setPixelColor(0, 0, QColor(0, 100, 200, 240));

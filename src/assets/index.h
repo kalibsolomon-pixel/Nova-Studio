@@ -23,7 +23,9 @@ struct Index {
     QMap<QString, QStringList> directories;
     QMap<QString, AssetIdentity> records;
     QString error;
-    static Index scan(const QString &root, const std::shared_ptr<std::atomic_bool> &cancel = {});
+    // baseDepth: folders above `root` in the pack, so a subtree scan keeps the full scan's depth limit.
+    static Index scan(const QString &root, const std::shared_ptr<std::atomic_bool> &cancel = {},
+                      int baseDepth = 0);
     static Index refresh(const QString &root, const Index &previous, const QStringList &paths,
                          const std::shared_ptr<std::atomic_bool> &cancel = {});
 };

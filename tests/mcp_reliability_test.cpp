@@ -233,6 +233,31 @@ class McpReliabilityTest : public QObject {
         }
     }
 
+    // Only listed tools run without editing permission: every defined tool is classified, and a
+    // tool nobody classified counts as a mutation.
+    void readOnlyAllowlist() {
+        int mutating = 0;
+        for (const auto &value : toolDefinitions()) {
+            const auto name = value.toObject()["name"].toString();
+            const bool hinted = value.toObject()["annotations"].toObject()["readOnlyHint"].toBool();
+            // Adopting reconnects to an open document: read-only by hint, but gated like an edit.
+            QCOMPARE(readOnlyTool(name), hinted && name != "nova.drafts.adopt");
+            mutating += !readOnlyTool(name);
+        }
+        QVERIFY(mutating > 10);
+        for (const auto name : {"nova.texture.edit", "nova.layer.edit", "nova.animation.edit", "nova.model.edit",
+                                "nova.uv.edit", "nova.edit.batch", "nova.edit.undo", "nova.edit.redo",
+                                "nova.workflow.execute", "nova.texture.adjust_bulk", "nova.asset.create",
+                                "nova.asset.open", "nova.asset.close", "nova.pack.bootstrap", "nova.drafts.adopt",
+                                "nova.drafts.save", "nova.drafts.save_all", "nova.texture.put_pixels",
+                                "nova.texture.palette_remap", "nova.texture.gradient_map", "nova.texture.erase"})
+            QVERIFY2(!readOnlyTool(name), name);
+        for (const auto name : {"nova.project.info", "nova.edit.preview", "nova.workflow.plan",
+                                "nova.edit.capabilities", "nova.drafts.list", "nova.texture.read"})
+            QVERIFY2(readOnlyTool(name), name);
+        for (const auto name : {"", "nova.future.tool", "nova.edit.future", "NOVA.PROJECT.INFO"})
+            QVERIFY2(!readOnlyTool(name), name);
+    }
     // Each kind of unusable destination gets its own code and a message naming the actual problem.
     void creationDestinations() {
         QElapsedTimer timer;

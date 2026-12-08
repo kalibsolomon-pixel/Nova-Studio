@@ -107,6 +107,54 @@ class BatchTests : public QObject {
             out.pattern = bad;
             QVERIFY2(!batch::safeOutputPath(out, "a/b/c.png", 0, &path, &error), bad);
         }
+        // Windows device names are unusable as files, with or without an extension.
+        for (const char *device : {"con", "PRN", "aux", "Nul", "com1", "COM9", "lpt1", "LPT9", "{dir}/con.backup",
+                                   "nul.tx"}) {
+            out.pattern = device;
+            QVERIFY2(!batch::safeOutputPath(out, "a/b/c.png", 0, &path, &error), device);
+            QVERIFY(error.contains("unsafe path component"));
+        }
+        out.pattern = "{dir}/{name}";
+        QVERIFY(!batch::safeOutputPath(out, "a/b/con.png", 0, &path, &error));
+        // Similar names are fine.
+        for (const char *name : {"console", "com0", "com10", "auxiliary", "lpt"}) {
+            out.pattern = name;
+            QVERIFY2(batch::safeOutputPath(out, "a/b/c.png", 0, &path, &error), name);
+        }
+    }
+    void failedInPlaceReplacementLeavesNoBackup() {
+#ifdef Q_OS_WIN
+        QTemporaryDir local;
+        const auto pack = local.path() + "/pack";
+        const QString rel = "assets/minecraft/textures/block/a.png";
+        const auto source = pack + '/' + rel;
+        QDir().mkpath(QFileInfo(source).absolutePath());
+        QVERIFY(savePng(source, pattern(8, 8, 4)));
+        const auto original = fileHash(source);
+        batch::Output out;
+        out.inPlace = true;
+        out.backupDirectory = local.path() + "/backup";
+        batch::Pipeline invert;
+        invert.steps = {{"invert", {}}};
+        auto plan = batch::plan(invert, pack, {rel}, out);
+        QCOMPARE(plan.ready, 1);
+        // The backup is written first; replacing a read-only source then fails.
+        QVERIFY(QFile::setPermissions(source, QFileDevice::ReadOwner));
+        auto report = batch::execute(invert, plan, out, {}, nullptr);
+        QCOMPARE(report.failed, 1);
+        QVERIFY(!QFileInfo::exists(plan.items[0].backup));
+        QCOMPARE(fileHash(source), original);
+        // A retry is not blocked by a leftover backup.
+        QVERIFY(QFile::setPermissions(source, QFileDevice::ReadOwner | QFileDevice::WriteOwner));
+        plan = batch::plan(invert, pack, {rel}, out);
+        QCOMPARE(plan.conflicts, 0);
+        QCOMPARE(plan.ready, 1);
+        report = batch::execute(invert, plan, out, {}, nullptr);
+        QCOMPARE(report.done, 1);
+        QCOMPARE(fileHash(plan.items[0].backup), original);
+#else
+        QSKIP("Windows file attributes");
+#endif
     }
     void dryRunAccuracy() {
         auto targets = batch::resolveTargets(files, batch::Scope::Pack, {});

@@ -71,11 +71,18 @@ void message(QtMsgType type, const QMessageLogContext &, const QString &text) {
                        " [" + QString::number(type) + "] " + text.left(8192) + '\n').toUtf8();
     {
         std::lock_guard lock(guard);
-        QFile file(currentLog);
-        if (!currentLog.isEmpty() && file.size() + line.size() <= Limit &&
-            file.open(QIODevice::WriteOnly | QIODevice::Append)) {
-            file.write(line);
-            file.flush();
+        if (!currentLog.isEmpty()) {
+            // Rotate instead of going silent, so late-session warnings and errors are kept.
+            if (QFile(currentLog).size() + line.size() > Limit) {
+                const auto previous = QFileInfo(currentLog).absolutePath() + "/studio-previous.log";
+                if (!QFile::exists(previous) || QFile::remove(previous))
+                    QFile::rename(currentLog, previous);
+            }
+            QFile file(currentLog);
+            if (file.size() + line.size() <= Limit && file.open(QIODevice::WriteOnly | QIODevice::Append)) {
+                file.write(line);
+                file.flush();
+            }
         }
     }
     // Preserve stderr for developer/test harnesses and fatal diagnostics.

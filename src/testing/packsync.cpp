@@ -39,12 +39,19 @@ bool sameVolume(const QString &a, const QString &b) {
     return first.isValid() && second.isValid() && first.rootPath() == second.rootPath();
 }
 // Removes leftovers of earlier interrupted syncs: only Nova-named children of
-// the Nova-owned staging root.
+// the Nova-owned staging root. Recent folders may belong to a sync running in
+// another Nova instance, so only stale ones are swept.
 void sweepStaging(const QString &stagingRoot) {
     static const QRegularExpression rule("^sync-[0-9a-f]{16}$");
-    for (const auto &entry : QDir(stagingRoot).entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot))
-        if (rule.match(entry.fileName()).hasMatch() && !linked(entry.absoluteFilePath()))
+    const auto cutoff = QDateTime::currentDateTimeUtc().addSecs(-10 * 60);
+    for (const auto &entry : QDir(stagingRoot).entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot)) {
+        if (!rule.match(entry.fileName()).hasMatch() || linked(entry.absoluteFilePath()))
+            continue;
+        const auto birth = entry.birthTime();
+        const auto touched = birth.isValid() ? qMax(birth, entry.lastModified()) : entry.lastModified();
+        if (touched < cutoff)
             QDir(entry.absoluteFilePath()).removeRecursively();
+    }
 }
 } // namespace
 
@@ -151,8 +158,10 @@ SyncOutcome syncTestPack(const QString &projectRoot, const QString &packName,
 }
 
 QByteArray mergeResourcePackOption(const QByteArray &options, const QString &folderName,
-                                   bool *changed) {
+                                   bool *changed, QString *error) {
     const QString entry = "file/" + folderName;
+    if (changed)
+        *changed = false;
     auto lines = QString::fromUtf8(options).split('\n');
     bool found = false, modified = false;
     for (auto &line : lines) {
@@ -161,7 +170,15 @@ QByteArray mergeResourcePackOption(const QByteArray &options, const QString &fol
         if (!body.startsWith("resourcePacks:"))
             continue;
         found = true;
-        auto array = QJsonDocument::fromJson(body.mid(14).toUtf8()).array();
+        QJsonParseError parse;
+        const auto document = QJsonDocument::fromJson(body.mid(14).toUtf8(), &parse);
+        if (parse.error != QJsonParseError::NoError || !document.isArray()) {
+            // Leave options.txt alone rather than replace a line Nova cannot read.
+            if (error)
+                *error = "The resourcePacks line in options.txt is not valid, so it was left unchanged";
+            return {};
+        }
+        auto array = document.array();
         if (!array.contains(entry)) {
             if (array.isEmpty())
                 array.append("vanilla");
@@ -206,7 +223,9 @@ bool enableTestPackOption(const QString &gameDirectory, const QString &folderNam
         current = file.readAll();
     }
     bool changed = false;
-    const auto merged = mergeResourcePackOption(current, folderName, &changed);
+    const auto merged = mergeResourcePackOption(current, folderName, &changed, error);
+    if (merged.isEmpty())
+        return false;
     return !changed || atomicWrite(path, merged, revision, error);
 }
 

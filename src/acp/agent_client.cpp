@@ -157,8 +157,11 @@ Session::Session(QObject *parent) : QObject(parent) {
 Session::~Session() {
     disconnect(&process, nullptr, this, nullptr);
     endTree();
-    if (process.state() != QProcess::NotRunning)
-        process.waitForFinished(2000);
+    if (process.state() != QProcess::NotRunning) {
+        // A hung agent must not stall the GUI thread for long when the window closes.
+        process.kill();
+        process.waitForFinished(200);
+    }
 }
 
 bool Session::start(const AgentProgram &program, const QString &workingDirectory, const QJsonArray &mcpServers,

@@ -273,6 +273,33 @@ class MinecraftTestingTest : public QObject {
         merged = mergeResourcePackOption("", "Nova Test - P", &changed);
         QCOMPARE(merged, QByteArray("resourcePacks:[\"vanilla\",\"file/Nova Test - P\"]\n"));
     }
+    void malformedResourcePacksLineIsKeptAndReported() {
+        const QByteArray options = "version:4440\r\nresourcePacks:[\"vanilla\",\r\nfov:0.5\r\n";
+        bool changed = true;
+        QString error;
+        QVERIFY(mergeResourcePackOption(options, "Nova Test - P", &changed, &error).isEmpty());
+        QVERIFY(!changed);
+        QVERIFY(!error.isEmpty());
+        // A value that parses but is not a list is not replaced either.
+        QVERIFY(mergeResourcePackOption("resourcePacks:\"vanilla\"\n", "Nova Test - P", &changed, &error).isEmpty());
+        QTemporaryDir root;
+        write(root.filePath("options.txt"), options);
+        error.clear();
+        QVERIFY(!enableTestPackOption(root.path(), "Nova Test - P", &error));
+        QVERIFY(!error.isEmpty());
+        QCOMPARE(read(root.filePath("options.txt")), options);
+    }
+    void recentStagingFromAnotherInstanceSurvivesSync() {
+        QTemporaryDir root;
+        const auto pack = makePack(root.filePath("P"));
+        const auto game = root.filePath("game");
+        QDir().mkpath(game);
+        // The folder of a sync that another Nova instance has just started.
+        const auto other = root.filePath("s/sync-0123456789abcdef");
+        write(other + "/pack/marker.txt", "in flight");
+        QVERIFY(syncTestPack(pack, "P", game, root.filePath("s")).ok);
+        QCOMPARE(read(other + "/pack/marker.txt"), QByteArray("in flight"));
+    }
     void launcherProfileMergeIsAdditive() {
         const QByteArray original = R"({"profiles":{"abc":{"name":"Mine","type":"custom","x":1}},
           "settings":{"keepLauncherOpen":true},"version":3,"unknownTop":{"a":[1,2]}})";

@@ -71,6 +71,10 @@ double PlaybackController::positionMilliseconds() const {
 }
 void PlaybackController::play() {
     if (running || !document || !document->animated() || !sequence.ticks()) return;
+    // A finished non-looping run restarts from the first entry instead of redrawing its last frame.
+    if (!looping && positionMilliseconds() >= double(sequence.ticks()) * 50) {
+        offset = 0; lastEntry = lastTick = -1;
+    }
     showing = running = true;
     elapsed.start();
     present();
