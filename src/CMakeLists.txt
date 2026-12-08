@@ -4,7 +4,7 @@ target_link_libraries(nova-diagnostics PUBLIC Qt6::Core)
 target_include_directories(nova-diagnostics PUBLIC app "${PROJECT_BINARY_DIR}/generated")
 add_library(nova-core STATIC core/core.cpp core/core.h core/document.cpp core/native.cpp core/revision.cpp core/revision.h
   core/pixelwrite.h core/editing.cpp core/animation.cpp core/animation_native.cpp core/minecraft_animation.cpp core/minecraft_animation.h core/imageops.h core/texture_edit.h core/texture_edit.cpp core/ops_internal.h core/ops_basics.cpp core/ops_color.cpp
-  core/ops_filter.cpp core/ops_transform.cpp core/ops_generate.cpp core/ops_registry.cpp core/palette.h core/palette.cpp)
+  core/ops_filter.cpp core/ops_transform.cpp core/ops_generate.cpp core/ops_registry.cpp core/palette.h core/palette.cpp core/palette_harmonizer.h core/palette_harmonizer.cpp)
 target_link_libraries(nova-core PUBLIC Qt6::Gui)
 target_include_directories(nova-core PUBLIC core)
 
@@ -13,12 +13,13 @@ target_include_directories(nova-asset-index PUBLIC assets)
 target_link_libraries(nova-asset-index PUBLIC Qt6::Core)
 
 add_library(nova-models STATIC models/models.h models/models.cpp models/dispatch.cpp models/mesh.cpp models/resources.h models/resources.cpp models/item_transform.cpp models/generated.cpp models/edit.h models/edit.cpp models/authoring.cpp models/creation.h models/creation.cpp models/display.h models/display.cpp models/render_layers.h models/render_layers.cpp models/tints.h models/tints.cpp models/special_models.h models/special_models.cpp models/texture_preview.h models/texture_preview.cpp)
-target_sources(nova-models PRIVATE models/validation.h models/validation.cpp)
+target_sources(nova-models PRIVATE models/validation.h models/validation.cpp models/pack_fix.h models/pack_fix.cpp)
 target_include_directories(nova-models PUBLIC models)
 target_link_libraries(nova-models PUBLIC nova-core nova-asset-index Qt6::Gui)
 
 add_library(nova-application STATIC app/settings.cpp app/settings.h app/session.cpp app/session.h app/session_edit.cpp app/playback.cpp app/playback.h app/material_playback.cpp app/material_playback.h app/animation_export.cpp app/animation_export.h app/presets.cpp app/presets.h app/batch.cpp app/batch.h app/native_batch.cpp app/native_batch.h app/project.cpp app/project.h app/recovery.cpp app/recovery.h
-  app/project_config.cpp app/project_config.h app/baseline_reset.cpp app/baseline_reset.h app/updates.cpp app/updates.h)
+  app/project_config.cpp app/project_config.h app/baseline_reset.cpp app/baseline_reset.h app/updates.cpp app/updates.h
+  app/version_migrator.cpp app/version_migrator.h)
 target_link_libraries(nova-application PUBLIC nova-core nova-asset-index)
 target_include_directories(nova-application PUBLIC app)
 # ResourceSource::fromBaseline exposes the verified baseline cache as a model source.
@@ -58,7 +59,8 @@ add_library(nova-vanilla STATIC
   vanilla/metadata.cpp vanilla/metadata.h
   vanilla/cache.cpp vanilla/cache.h
   vanilla/installer.cpp vanilla/installer.h
-  vanilla/overlay.cpp vanilla/overlay.h)
+  vanilla/overlay.cpp vanilla/overlay.h
+  vanilla/migration_tree.cpp vanilla/migration_tree.h)
 target_include_directories(nova-vanilla PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(nova-vanilla PUBLIC nova-core nova-asset-index nova-testing Qt6::Core Qt6::Network
   Qt6::Concurrent)
@@ -74,7 +76,7 @@ if(WIN32)
 endif()
 add_library(nova-mcp-service STATIC
   mcp/inspection.cpp mcp/inspection.h mcp/scope.cpp mcp/scope.h mcp/service.cpp mcp/service.h
-  mcp/sources.cpp mcp/sources.h mcp/relationships.cpp mcp/relationships.h mcp/vanilla_access.cpp mcp/vanilla_access.h)
+  mcp/sources.cpp mcp/sources.h mcp/relationships.cpp mcp/relationships.h mcp/vanilla_access.cpp mcp/vanilla_access.h mcp/fix_tool.cpp mcp/fix_tool.h mcp/migration_tool.cpp mcp/migration_tool.h)
 target_link_libraries(nova-mcp-service PUBLIC nova-mcp-protocol nova-models Qt6::Network Qt6::Concurrent
   PRIVATE nova-application nova-vanilla)
 # Phase 4-G: MCP client (AI agent) detection and configuration for onboarding.
@@ -126,6 +128,8 @@ add_library(nova-workspace STATIC
   ui/refinements.cpp
   ui/support.cpp ui/updater.cpp ui/updater.h
   ui/baseline_ui.cpp ui/baseline_ui.h
+  ui/migrate_dialog.cpp ui/migrate_dialog.h
+  ui/harmonizer_dialog.cpp ui/harmonizer_dialog.h
   ui/legal.cpp ui/legal.h
   rendering/canvas.cpp rendering/canvas.h rendering/onion.cpp rendering/cube.cpp rendering/cube.h
   rendering/preview_state.cpp

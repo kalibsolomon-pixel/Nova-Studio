@@ -210,6 +210,8 @@ class Window : public QMainWindow {
     void openProblemAsset(const QString &path);
     void createResourceAsset();
     void modelBatch();
+    void migratePackVersion();
+    void paletteHarmonizer();
     std::shared_ptr<mc::Library> modelLibrary = std::make_shared<mc::Library>();
     std::shared_ptr<std::atomic_bool> modelCancel;
     quint64 modelGeneration = 0;

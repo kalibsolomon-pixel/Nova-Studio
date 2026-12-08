@@ -201,14 +201,14 @@ class McpTest : public QObject {
             return QJsonDocument::fromJson(block["text"].toString().toUtf8()).object();
         };
         const auto list = result(protocol.receive(request(5, "tools/list")).response)["tools"].toArray();
-        QCOMPARE(list.size(), 45);
+        QCOMPARE(list.size(), 49);
         // The listing omits the spec-optional outputSchema (a size decision; structuredContent is
-        // unchanged). The full definitions still carry exactly 39 for the result-conformance
+        // unchanged). The full definitions still carry exactly 43 for the result-conformance
         // checks, so count them there.
         int schemas = 0;
         for (const auto &entry : toolDefinitions())
             schemas += entry.toObject().contains("outputSchema");
-        QCOMPARE(schemas, 39);
+        QCOMPARE(schemas, 43);
         QSet<QString> titles;
         for (const auto &entry : list) {
             const auto tool = entry.toObject();
@@ -413,7 +413,7 @@ class McpTest : public QObject {
         QTRY_VERIFY(status->text().startsWith("Connected"));
         saveScreenshot(dialog, "connected");
         client.write(request(2, "tools/list"));
-        QCOMPARE(receive(client)["result"].toObject()["tools"].toArray().size(), 45);
+        QCOMPARE(receive(client)["result"].toObject()["tools"].toArray().size(), 49);
         client.write("broken\n");
         QCOMPARE(receive(client)["error"].toObject()["code"].toInt(), -32700);
 

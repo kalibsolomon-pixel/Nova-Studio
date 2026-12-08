@@ -15,6 +15,8 @@
 #include "minecraft_animation.h"
 #include "project.h"
 #include "vanilla_access.h"
+#include "fix_tool.h"
+#include "migration_tool.h"
 #include "vanilla/cache.h"
 #include <QMessageAuthenticationCode>
 #include <QJsonArray>
@@ -781,7 +783,7 @@ void Window::ensureMcpService() {
                 tool == "validation_revision_check";
             const bool related = tool == "nova.asset.relationships";
             if (tool == "nova.model.inspect" || tool == "nova.asset.inspect" || batch || context || related ||
-                tool == "nova.pack.validate" || tool == "nova.workflow.validate_changes")
+                tool == "nova.pack.validate" || tool == "nova.pack.fix" || tool == "nova.workflow.validate_changes")
                 snapshot.models = modelPanel->documentSources();
             if (related || tool == "nova.pack.validate" || tool.startsWith("nova.vanilla.") ||
                 tool == "nova.texture.analyze" || (!snapshot.textureTargets.isEmpty() &&
@@ -833,7 +835,8 @@ void Window::ensureMcpService() {
                 snapshot.styleNotes = describeStyleNotes(project);
             if (tool == "nova.project.info")
                 snapshot.unsavedCount = int(unsavedDocuments(true).size());
-            if (tool == "nova.pack.validate" || related) {
+            if (tool == "nova.pack.validate" || tool == "nova.pack.fix" || tool == "nova.pack.migrate_plan" ||
+                tool == "nova.pack.migrate" || related) {
                 // Open unsaved documents are validated too; one that cannot be read is reported, never skipped.
                 for (const auto &doc : session.all()) {
                     const auto relative = QDir(project).relativeFilePath(doc->path);
@@ -932,6 +935,54 @@ void Window::ensureMcpService() {
                     return {{"created", true}, {"changed", true}, {"createdDirectories", QJsonArray::fromStringList(created)},
                             {"minecraftVersion", version->id}, {"packFormat", version->format.major},
                             {"changeSummary", summary}};
+                };
+                return {};
+            }
+            if (request.tool == "nova.pack.migrate") {
+                // Applies exactly the plan the caller reviewed; every changed file is journaled.
+                mcp::Scope scope(snapshot.root, snapshot.rootIdentity);
+                auto migration = mcp::migrationRequest(snapshot, scope, request.arguments, {});
+                if (!migration.error.isEmpty())
+                    return migration.error;
+                const auto plan = std::make_shared<migrate::Plan>(migrate::planMigration(snapshot.root, migration.options));
+                if (!plan->error.isEmpty())
+                    return toolError("migration_unavailable", plan->error);
+                if (plan->id() != migration.planId)
+                    return toolError("stale_plan", "The pack or the arguments changed since the plan was made. Call "
+                                     "nova.pack.migrate_plan again and apply the plan it returns.");
+                commit = [this, plan]() -> QJsonObject {
+                    if (QApplication::activeModalWidget())
+                        return toolError("document_busy", "Finish the current editor dialog first.");
+                    const auto report = migrate::executeMigration(*plan);
+                    if (report.complete && !report.files.isEmpty()) {
+                        pendingChanges += report.files;
+                        fullRescan = true;
+                        indexDebounce->start(50);
+                    }
+                    return mcp::migrationReport(*plan, report);
+                };
+                return {};
+            }
+            if (request.tool == "nova.pack.fix") {
+                // Planned from the saved files and open drafts; applying is revision-checked and journaled.
+                const auto fixRequest = mcp::packFixRequest(request.arguments);
+                const auto plan = std::make_shared<mcp::PackFixPlan>(mcp::planPackFix(snapshot, fixRequest, {}));
+                if (!plan->error.isEmpty())
+                    return plan->error;
+                if (fixRequest.dryRun || plan->fixes.isEmpty())
+                    return mcp::packFixResult(fixRequest, *plan, mc::applyFixes(snapshot.root, plan->fixes, true));
+                commit = [this, snapshot, plan, fixRequest]() -> QJsonObject {
+                    if (QApplication::activeModalWidget())
+                        return toolError("document_busy", "Finish the current editor dialog first.");
+                    const auto batch = mc::applyFixes(snapshot.root, plan->fixes, false);
+                    if (!batch.files.isEmpty() && batch.complete) {
+                        pendingChanges += batch.files;
+                        indexDebounce->start(50);
+                    }
+                    if (!batch.complete)
+                        return toolError("fix_failed", batch.error.isEmpty() ? "Nova could not apply the fixes." : batch.error,
+                                         {{"unchanged", batch.journal.isEmpty()}});
+                    return mcp::packFixResult(fixRequest, *plan, batch);
                 };
                 return {};
             }
@@ -1275,7 +1326,7 @@ void Window::ensureMcpService() {
                 {"tools", QJsonArray{"nova.texture.edit", "nova.layer.edit", "nova.animation.edit",
                                      "nova.model.edit", "nova.uv.edit", "nova.edit.batch", "nova.edit.undo", "nova.edit.redo",
                                      "nova.texture.put_pixels", "nova.texture.palette_remap", "nova.texture.gradient_map",
-                                     "nova.texture.erase", "nova.texture.adjust_bulk", "nova.asset.open",
+                                     "nova.texture.harmonize_palette", "nova.texture.erase", "nova.texture.adjust_bulk", "nova.asset.open",
                                      "nova.asset.close"}}};
             if (capabilities && asset.isEmpty())
                 return result;

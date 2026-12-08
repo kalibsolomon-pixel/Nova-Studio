@@ -3,6 +3,7 @@
 // channels with straight alpha, and alpha is preserved. Exposure and colour
 // temperature convert through linear light because they model light intensity.
 #include "ops_internal.h"
+#include "palette_harmonizer.h"
 
 namespace nova::ops::detail {
 namespace {
@@ -273,6 +274,19 @@ QImage paletteMap(const QImage &src, const Params &p, const Context &ctx, QStrin
     }
     return ditherToPalette(src, palette, ditherFromName(p.s("dither")),
                            distanceFromName(p.s("metric")), ctx);
+}
+QImage harmonizePalette(const QImage &src, const Params &p, const Context &ctx, QString *error) {
+    harmonize::Settings settings;
+    settings.palette = p.palette("palette", ctx);
+    settings.strength = p.i("strength");
+    settings.luminance = p.i("preserve_luminance");
+    if (!settings.valid()) {
+        if (error)
+            *error = QString("Choose a master palette of 1 to %1 colours").arg(harmonize::MaxPaletteColors);
+        return {};
+    }
+    harmonize::Mapper mapper(settings);
+    return mapPixels(src, ctx, [&](QRgb c, int, int) { return mapper.map(c); });
 }
 QImage alphaThreshold(const QImage &src, const Params &p, const Context &ctx, QString *) {
     const int t = p.i("threshold");

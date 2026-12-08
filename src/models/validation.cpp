@@ -11,6 +11,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QUuid>
+#include <algorithm>
 #include <cmath>
 namespace nova::mc {
 QString severityName(Severity s) {
@@ -27,15 +28,18 @@ QString severityName(Severity s) {
     return {};
 }
 QJsonObject Diagnostic::json() const {
-    return {{"severity", severityName(severity)},
-            {"code", code},
-            {"file", file},
-            {"field", field},
-            {"line", line},
-            {"explanation", message},
-            {"suggested_action", suggestion},
-            {"affected_dependencies", QJsonArray::fromStringList(affected)},
-            {"repair_available", !replacement.isEmpty()}};
+    QJsonObject row{{"severity", severityName(severity)},
+                    {"code", code},
+                    {"file", file},
+                    {"field", field},
+                    {"line", line},
+                    {"explanation", message},
+                    {"suggested_action", suggestion},
+                    {"affected_dependencies", QJsonArray::fromStringList(affected)},
+                    {"repair_available", !replacement.isEmpty()}};
+    if (fix.valid())
+        row["autofix"] = fix.json();
+    return row;
 }
 QJsonObject ValidationReport::json() const {
     QJsonArray rows;
@@ -156,6 +160,11 @@ ValidationReport ValidationEngine::run(const QString &root, const Index &index, 
     QSet<QString> folded;
     int ordinal = 0;
     int repairCount = 0;
+    // Structured autofixes keep their replacement preview within a fixed budget per run.
+    constexpr int MaxFixProposals = 256;
+    constexpr qsizetype MaxFixBytes = 16 * 1024 * 1024;
+    int fixCount = 0;
+    qsizetype fixBytes = 0;
     for (const auto &file : index.files) {
         if (cancel && cancel->load()) {
             report.canceled = true;
@@ -183,6 +192,27 @@ ValidationReport ValidationEngine::run(const QString &root, const Index &index, 
                     affected = library.dependents(file).mid(0, 256);
                 d.affected = affected;
                 rows.append(d);
+            }
+        };
+        // A finding Nova can repair. The structured fix is always attached; the replacement preview
+        // only for a saved file read from disk (a draft or a guarded read has no revision to protect).
+        auto fixable = [&](Severity s, const QString &code, const QString &field, const QString &message,
+                           const QString &action, AutoFix fix, const QJsonObject &document, qsizetype bytes,
+                           bool preview, const Revision &rev) {
+            const auto before = rows.size();
+            add(s, code, field, message, action);
+            if (rows.size() == before)
+                return;
+            fix.file = file;
+            const auto effect = applyAutoFix(fix, document);
+            if (!effect)
+                return; // nothing to repair after all: no fix is advertised
+            rows.last().fix = fix;
+            if (preview && fixCount < MaxFixProposals && fixBytes + bytes <= MaxFixBytes) {
+                rows.last().replacement = effect->document;
+                rows.last().revision = rev;
+                ++fixCount;
+                fixBytes += bytes;
             }
         };
         auto previous = cache.constFind(file);
@@ -229,9 +259,19 @@ ValidationReport ValidationEngine::run(const QString &root, const Index &index, 
                         bytes = input->read(2 * 1024 * 1024 + 1);
                         doc = QJsonDocument::fromJson(bytes, &parse);
                         if (parse.error != QJsonParseError::NoError || !doc.isObject()) {
-                            add(Severity::Error, "malformed_json", "",
-                                "Malformed JSON: " + parse.errorString(),
-                                "Correct JSON syntax in the source file");
+                            // An empty pack.mcmeta has nothing to preserve, so it can be recreated.
+                            if (file == "pack.mcmeta" && bytes.trimmed().isEmpty())
+                                fixable(Severity::Error, "malformed_json", "",
+                                        "Malformed JSON: " + parse.errorString(),
+                                        "Recreate the empty pack metadata",
+                                        {FixId::CreatePackMetadata,
+                                         "Create pack.mcmeta for Minecraft " + library.version(), {}, true,
+                                         {{"version", library.version()}}},
+                                        QJsonObject{}, bytes.size(), !reader, rev);
+                            else
+                                add(Severity::Error, "malformed_json", "",
+                                    "Malformed JSON: " + parse.errorString(),
+                                    "Correct JSON syntax in the source file");
                             if (!rows.isEmpty())
                                 rows.last().line = bytes.left(parse.offset).count('\n') + 1;
                         } else {
@@ -359,6 +399,39 @@ ValidationReport ValidationEngine::run(const QString &root, const Index &index, 
                                         ++repairCount;
                                     }
                                 }
+                                const bool preview = !inMemory && !reader;
+                                QString uvField;
+                                if (const int uv = uvOutOfBounds(o, &uvField))
+                                    fixable(Severity::Warning, "uv_bounds", uvField,
+                                            QString("%1 UV value(s) lie outside 0–16").arg(uv),
+                                            "Clamp the UV coordinates into the 0–16 texture space",
+                                            {FixId::ClampUv, "Clamp UV coordinates to 0–16", {}, true, {}}, o,
+                                            bytes.size(), preview, rev);
+                                if (const int slashes = backslashReferences(o))
+                                    fixable(Severity::Warning, "backslash_path", "",
+                                            QString("%1 resource reference(s) use backslashes").arg(slashes),
+                                            "Use forward slashes in resource references",
+                                            {FixId::NormalizePaths, "Replace backslashes with forward slashes", {}, true, {}},
+                                            o, bytes.size(), preview, rev);
+                                // Variables bound here that no element of this model or its parents uses.
+                                // Only a leaf model can be checked: a model that others inherit from may
+                                // bind variables for them.
+                                const auto family = library.dependents(file);
+                                const bool inherited =
+                                    std::any_of(family.begin(), family.end(), [](const QString &dependent) {
+                                        return !Location::fromAsset(dependent, "models").isEmpty();
+                                    });
+                                if (m.valid && !m.generated && !inherited) {
+                                    const auto unused = unusedTextureVariables(o, m.resolved);
+                                    if (!unused.isEmpty())
+                                        fixable(Severity::Information, "unused_texture_variable",
+                                                "/textures/" + unused.first(),
+                                                "Unused texture variable(s): " + unused.join(", "),
+                                                "Remove the unused bindings",
+                                                {FixId::RemoveUnusedTextures, "Remove unused texture variables", {}, false,
+                                                 {{"variables", QJsonArray::fromStringList(unused)}}},
+                                                o, bytes.size(), preview, rev);
+                                }
                             } else if (!Location::fromAsset(file, "blockstates").isEmpty() ||
                                        !Location::fromAsset(file, "items").isEmpty()) {
                                 const bool item = !Location::fromAsset(file, "items").isEmpty();
@@ -436,9 +509,14 @@ ValidationReport ValidationEngine::run(const QString &root, const Index &index, 
                             }
                             if (file == "pack.mcmeta") {
                                 const auto message = Project::validateMetadata(bytes);
+                                const bool preview = !inMemory && !reader;
+                                AutoFix repair{FixId::RepairPackMetadata,
+                                               "Repair pack.mcmeta for Minecraft " + library.version(), {}, true,
+                                               {{"version", library.version()}}};
                                 if (!message.isEmpty())
-                                    add(Severity::Error, "pack_format", "/pack", message,
-                                        "Correct the metadata through Project Properties");
+                                    fixable(Severity::Error, "pack_format", "/pack", message,
+                                            "Correct the metadata through Project Properties", repair, o,
+                                            bytes.size(), preview, rev);
                                 else {
                                     const auto pack = o["pack"].toObject();
                                     const auto lo = PackFormat::parse(pack.contains("min_format")
@@ -450,12 +528,17 @@ ValidationReport ValidationEngine::run(const QString &root, const Index &index, 
                                                                       true);
                                     for (const auto &v : gameVersions())
                                         if (v.id == library.version() && lo && hi &&
-                                            (v.format < *lo || v.format > *hi))
-                                            add(Severity::Warning, "pack_target", "/pack",
-                                                "Pack format range excludes selected Minecraft "
-                                                "target",
-                                                "Choose a compatible target or explicitly update "
-                                                "metadata");
+                                            (v.format < *lo || v.format > *hi)) {
+                                            // Retargeting declares compatibility the pack may not have,
+                                            // so it is never part of "Fix All Safe".
+                                            repair.safe = false;
+                                            fixable(Severity::Warning, "pack_target", "/pack",
+                                                    "Pack format range excludes selected Minecraft "
+                                                    "target",
+                                                    "Choose a compatible target or explicitly update "
+                                                    "metadata",
+                                                    repair, o, bytes.size(), preview, rev);
+                                        }
                                 }
                             }
                             if (file.endsWith(".png.mcmeta") && o.contains("animation")) {
@@ -484,8 +567,22 @@ ValidationReport ValidationEngine::run(const QString &root, const Index &index, 
                                 else {
                                     AnimationState state;
                                     QString message;
-                                    if (!parseAnimation(imageReader.read(), o, library.version(), &state,
-                                                        &message))
+                                    const auto sheetImage = imageReader.read();
+                                    const auto frame =
+                                        minecraftFrameSize(sheetImage.size(), o["animation"].toObject());
+                                    const int frames = frame.isEmpty() ? 0
+                                        : (sheetImage.width() / frame.width()) * (sheetImage.height() / frame.height());
+                                    if (const int stray = frames ? invalidFrameEntries(o, frames) : 0)
+                                        // Reported as the animation error it always was, now with a repair.
+                                        fixable(Severity::Error, "animation", "/animation/frames",
+                                                QString("Playback index exceeds available source frames: %1 "
+                                                        "entr%2 outside the spritesheet's %3 frame(s)")
+                                                    .arg(stray).arg(stray == 1 ? "y is" : "ies are").arg(frames),
+                                                "Remove the out-of-range playback entries",
+                                                {FixId::TrimAnimationFrames, "Trim playback entries to the available frames",
+                                                 {}, true, {{"frameCount", frames}}},
+                                                o, bytes.size(), !inMemory && !reader, rev);
+                                    else if (!parseAnimation(sheetImage, o, library.version(), &state, &message))
                                         add(Severity::Error, "animation", "/animation", message,
                                             "Correct frame size, indices and timing");
                                 }
@@ -546,6 +643,12 @@ ValidationReport ValidationEngine::run(const QString &root, const Index &index, 
         d.code = "missing_pack_metadata";
         d.message = "Resource pack metadata is missing";
         d.suggestion = "Create pack metadata using Project Properties";
+        d.fix = {FixId::CreatePackMetadata, "Create pack.mcmeta for Minecraft " + library.version(), "pack.mcmeta",
+                 true, {{"version", library.version()}}};
+        // A guarded read cannot prove the file is still absent when it is applied, and unsaved models are
+        // being validated from memory: neither offers a disk repair.
+        if (!reader && documents.isEmpty())
+            d.replacement = packMetadataFor({}, library.version());
         report.diagnostics.append(d);
     }
     for (const auto &s : library.diagnostics) {

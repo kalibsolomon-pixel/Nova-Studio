@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "batchdialog.h"
 #include "creation.h"
+#include "harmonizer_dialog.h"
+#include "migrate_dialog.h"
 #include "fabric_testing.h"
 #include "minecraft_testing.h"
 #include "modelpanel.h"
@@ -39,6 +41,7 @@ void Window::buildResourceTools(QMenu *view) {
     action("Validate Resources", "validateResources", [this] { showProblems(true); })
         ->setShortcut(QKeySequence("F8"));
     action("Process Model Textures…", "processModelTextures", [this] { modelBatch(); });
+    action("Migrate Pack Version…", "migratePackVersion", [this] { migratePackVersion(); });
     action("Related Assets…", "relatedAssets", [this] { showRelatedAssets(); });
     action("MCP Integration…", "mcpAccess", [this] { showMcpAccess(); });
     // Agent Session is user-initiated: nothing runs until it is started from this action.
@@ -73,6 +76,11 @@ void Window::buildResourceTools(QMenu *view) {
         }
     });
     buildBaselineMenu(menu);
+    auto tools = menuBar()->addMenu("&Tools");
+    tools->setObjectName("menu-Tools");
+    auto harmonizer = tools->addAction("Palette Harmonizer…");
+    harmonizer->setObjectName("paletteHarmonizer");
+    connect(harmonizer, &QAction::triggered, this, [this] { paletteHarmonizer(); });
 }
 QStringList Window::unsavedMinecraftOutputs() {
     QStringList names;
@@ -250,6 +258,55 @@ void Window::createResourceAsset() {
         }
         statusBar()->showMessage("Assets created", 6000);
     });
+}
+void Window::paletteHarmonizer() {
+    if (project.isEmpty()) {
+        statusBar()->showMessage("Open a resource pack to harmonize its palette", 5000);
+        return;
+    }
+    HarmonizerDialog::Context context;
+    context.root = project;
+    context.files = collection.files;
+    context.selected = nav.selected;
+    // Textures with unsaved edits are never overwritten from their older files.
+    context.openDocuments = [this] {
+        QStringList open;
+        for (const auto &doc : session.all())
+            if (doc->modified() || doc->exportModified())
+                open << QDir::cleanPath(doc->path);
+        return open;
+    };
+    context.changed = [this](const QStringList &paths) {
+        pendingChanges += paths;
+        indexDebounce->start(50);
+    };
+    HarmonizerDialog dialog(context, this);
+    dialog.exec();
+}
+void Window::migratePackVersion() {
+    if (project.isEmpty()) {
+        statusBar()->showMessage("Open a resource pack to migrate it", 5000);
+        return;
+    }
+    MigrateDialog::Context context;
+    context.root = project;
+    // Files with unsaved edits are listed for review, never rewritten under an open document.
+    context.blocked = [this] {
+        QStringList files = unsavedMinecraftOutputs();
+        for (const auto &doc : session.all())
+            if (doc->modified())
+                files << QDir(project).relativeFilePath(doc->path);
+        return files;
+    };
+    context.currentTarget = [this] { return modelPanel->catalog()->version(); };
+    context.setTarget = [this](const QString &version) { modelPanel->setMinecraftVersion(version); };
+    context.changed = [this](const QStringList &paths) {
+        pendingChanges += paths;
+        fullRescan = true;
+        indexDebounce->start(50);
+    };
+    MigrateDialog dialog(context, this);
+    dialog.exec();
 }
 void Window::modelBatch() {
     auto library = modelPanel->catalog();

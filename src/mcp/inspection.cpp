@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "inspection.h"
+#include "migration_tool.h"
 #include "relationships.h"
 #include "scope.h"
 #include "sources.h"
@@ -937,6 +938,13 @@ QJsonObject inspect(const Snapshot &s, const QString &tool, const QJsonObject &a
         return {{"generation", s.generation}, {"assets", assets},
                 {"nextOffset", more ? QJsonValue(offset + limit) : QJsonValue()}};
     }
+    if (tool == "nova.pack.migrate_plan") {
+        auto request = migrationRequest(s, scope, args, cancel);
+        if (!request.error.isEmpty())
+            return request.error;
+        const auto plan = migrate::planMigration(s.root, request.options);
+        return cancel->load() || plan.canceled ? canceled() : migrationPlanResult(s, plan);
+    }
     if (tool == "nova.vanilla.list")
         return vanillaList(s, args, cancel);
     if (tool == "nova.vanilla.texture")
@@ -1316,6 +1324,12 @@ QJsonObject inspect(const Snapshot &s, const QString &tool, const QJsonObject &a
             QJsonObject diagnostic{{"severity", severity}, {"code", d.code},
                 {"assetId", editable.records.contains(d.file) ? QJsonValue(assetIdentifier(s, d.file)) : QJsonValue()},
                 {"message", diagnosticText(classified.message)}, {"field", d.field.left(256)}, {"line", d.line}};
+            // Read-only callers see which findings nova.pack.fix can repair; the file path stays internal.
+            if (d.fix.valid()) {
+                auto fix = d.fix.json();
+                fix.remove("file");
+                diagnostic["autofix"] = fix;
+            }
             if (sources) {
                 diagnostic["rule"] = classified.rule;
                 diagnostic["nextStep"] = diagnosticText(classified.next);

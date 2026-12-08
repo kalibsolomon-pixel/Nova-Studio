@@ -1239,7 +1239,7 @@ async def main() -> None:
             assert initialized.protocolVersion == "2025-11-25"
             assert initialized.capabilities.tools is not None
             tools = await client.list_tools()
-            assert len(tools.tools) == 45
+            assert len(tools.tools) == 49
             # The SDK parses the complete annotations; only the two saves are destructive.
             for tool in tools.tools:
                 assert tool.annotations.title and tool.annotations.openWorldHint is False, tool.name

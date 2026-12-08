@@ -21,7 +21,7 @@ bool readOnlyTool(const QString &tool) {
         "nova.workflow.plan", "nova.edit.capabilities", "nova.edit.preview", "nova.asset.create_preview",
         "nova.asset.preview_image", "nova.guide.list", "nova.guide.get", "nova.drafts.list",
         "nova.vanilla.list", "nova.vanilla.texture", "nova.asset.relationships", "nova.texture.read",
-        "nova.texture.analyze"};
+        "nova.texture.analyze", "nova.pack.migrate_plan"};
     return readOnlyTools.contains(tool);
 }
 Service::Service(std::function<bool(Snapshot &, const QString &)> provider, QObject *parent)

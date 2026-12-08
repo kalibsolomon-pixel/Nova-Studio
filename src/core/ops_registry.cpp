@@ -130,6 +130,11 @@ const std::vector<Entry> &entries() {
                {Pal("palette", "Palette"), Ch("dither", "Dithering", Dithers),
                 Ch("metric", "Colour distance", withDefault(distanceNames(), "Perceptual (redmean)"))}),
             paletteMap);
+        add(op("harmonize_palette", "Harmonize to Palette", "Adjust",
+               "Pulls colours toward a master palette; alpha and transparent pixels are kept, and lightness keeps the shading",
+               {Pal("palette", "Master palette"), I("strength", "Strength %", 0, 100, 100, "How far each colour moves to its palette colour"),
+                I("preserve_luminance", "Keep lightness %", 0, 100, 80, "How much of each pixel's own lightness is kept")}),
+            harmonizePalette);
         add(op("alpha_threshold", "Alpha Threshold", "Adjust", "Snaps alpha to fully opaque or fully transparent",
                {I("threshold", "Threshold", 1, 255, 128)}),
             alphaThreshold);

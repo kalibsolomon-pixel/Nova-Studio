@@ -95,7 +95,7 @@ QImage gaussian(const QImage &src, double sigma, bool wrap, const Context &ctx);
 NOVA_OP(brightnessContrast); NOVA_OP(hueSaturation); NOVA_OP(exposure); NOVA_OP(gammaOp);
 NOVA_OP(temperatureTint); NOVA_OP(levels); NOVA_OP(curves); NOVA_OP(channels);
 NOVA_OP(replaceColor); NOVA_OP(grayscale); NOVA_OP(invert); NOVA_OP(colorize);
-NOVA_OP(posterize); NOVA_OP(quantize); NOVA_OP(paletteMap); NOVA_OP(alphaThreshold);
+NOVA_OP(posterize); NOVA_OP(quantize); NOVA_OP(paletteMap); NOVA_OP(harmonizePalette); NOVA_OP(alphaThreshold);
 NOVA_OP(transparencyCleanup); NOVA_OP(hsvNoise); NOVA_OP(fillColor); NOVA_OP(gradient);
 // filters
 NOVA_OP(boxBlur); NOVA_OP(gaussianBlur); NOVA_OP(sharpen); NOVA_OP(unsharpMask); NOVA_OP(median);

@@ -385,6 +385,26 @@ target_link_libraries(nova-baseline-gui-tests PRIVATE nova-workspace Qt6::Test Q
 add_test(NAME baseline-gui COMMAND nova-baseline-gui-tests)
 set_tests_properties(baseline-gui PROPERTIES RUN_SERIAL TRUE TIMEOUT 600)
 
+# Actionable pack lint: structured autofixes with previews, journaled atomic apply and undo.
+add_executable(nova-pack-fix-tests pack_fix_test.cpp)
+target_link_libraries(nova-pack-fix-tests PRIVATE nova-models nova-application nova-asset-index Qt6::Test)
+add_test(NAME pack-fix COMMAND nova-pack-fix-tests)
+
+# Journaled pack version migration: dry-run plan, execution, rollback and refusal on stale input.
+add_executable(nova-version-migrator-tests version_migrator_test.cpp)
+target_link_libraries(nova-version-migrator-tests PRIVATE nova-application nova-asset-index Qt6::Test)
+add_test(NAME version-migrator COMMAND nova-version-migrator-tests)
+
+# Namespace palette harmonizer: hero extraction, alpha preservation, blending, registry op, compact tool, batches.
+add_executable(nova-palette-harmonizer-tests palette_harmonizer_test.cpp)
+target_link_libraries(nova-palette-harmonizer-tests PRIVATE nova-application nova-core Qt6::Test)
+add_test(NAME palette-harmonizer COMMAND nova-palette-harmonizer-tests)
+
+# The dialogs behind the pack tools: Problems panel fixes and undo, version migration, palette harmonizer.
+add_executable(nova-pack-tools-gui-tests pack_tools_gui_test.cpp)
+target_link_libraries(nova-pack-tools-gui-tests PRIVATE nova-workspace Qt6::Test)
+add_test(NAME pack-tools-gui COMMAND nova-pack-tools-gui-tests)
+
 # Every suite gets its own MCP connection-offer folder inside the build tree, never the user profile.
 add_library(nova-test-display OBJECT test_display.cpp)
 target_link_libraries(nova-test-display PRIVATE Qt6::Widgets)

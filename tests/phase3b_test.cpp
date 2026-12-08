@@ -375,7 +375,7 @@ class Phase3BTests : public QObject {
             mnemonics << a->text().mid(at + 1, 1).toLower();
         }
         QCOMPARE(titles, (QStringList{"File", "Edit", "Image", "Layer", "Select", "Effects", "Animation",
-                                      "Resources", "View", "Help"}));
+                                      "Resources", "Tools", "View", "Help"}));
         QCOMPARE(QSet<QString>(mnemonics.begin(), mnemonics.end()).size(), mnemonics.size());
         QVERIFY(window->close());
     }

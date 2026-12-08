@@ -21,6 +21,7 @@ class ResourceTools : public QWidget {
     QComboBox *scope;
     QLabel *status, *detail;
     QPushButton *run, *cancelButton, *open, *repair, *exportText, *exportJson;
+    QPushButton *fixOne, *fixAll, *undoFix;
     QProgressBar *progress;
     mc::ValidationEngine engine;
     mc::ValidationReport report;
@@ -33,6 +34,13 @@ class ResourceTools : public QWidget {
     void populateMinecraft();
     void select();
     void fix();
+    // One-click autofixes: applied through revision-checked atomic writes with a journal, so
+    // "Undo last fix" restores the originals.
+    void applyAutofixes(const QVector<int> &findings, const QString &what);
+    void fixSelected();
+    void fixAllSafe();
+    void undoLastFix();
+    void refreshAutofixes();
     void exportReport(bool json);
 
   public:

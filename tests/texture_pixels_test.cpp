@@ -699,7 +699,7 @@ class TexturePixelsTest : public QObject {
     // Phase 1 tool definitions stay compatible outside the intentional validation and preview changes.
     void schemas() {
         const auto definitions = toolDefinitions();
-        QCOMPARE(definitions.size(), 45);
+        QCOMPARE(definitions.size(), 49);
         const auto phase1 = parse(bytes(QString::fromUtf8(NOVA_PHASE1_TOOLS)));
         QCOMPARE(phase1.size(), 32);
         const QSet<QString> previewEdits{"nova.texture.edit", "nova.layer.edit", "nova.animation.edit",
@@ -938,13 +938,13 @@ class TexturePixelsTest : public QObject {
             }
             QVERIFY2(commands.size() > 0 && commands == fullCommands, qPrintable(name));
             if (name == "nova.edit.preview" || name.startsWith("nova.workflow."))
-                QVERIFY2(commands.size() == 82 && commands.contains("put_pixels") &&
-                         commands.contains("hue_saturation") && commands.contains("uv_rotate"), qPrintable(name));
+                QVERIFY2(commands.size() == 83 && commands.contains("put_pixels") &&
+                         commands.contains("hue_saturation") && commands.contains("harmonize_palette") && commands.contains("uv_rotate"), qPrintable(name));
             if (name == "nova.texture.edit")
                 QVERIFY2(commands.size() == 54 && commands.contains("fill_rect") && commands.contains("gen_noise") &&
                          !commands.contains("layer_add") && !commands.contains("put_pixels"), qPrintable(name));
             if (name == "nova.texture.adjust_bulk")
-                QVERIFY2(commands.size() == 16 && commands.contains("palette_remap") && commands.contains("colorize") &&
+                QVERIFY2(commands.size() == 17 && commands.contains("palette_remap") && commands.contains("harmonize_palette") && commands.contains("colorize") &&
                          !commands.contains("fill_rect"), qPrintable(name));
             if (name == "nova.asset.create_preview")
                 QVERIFY2(commands.size() == 3 && commands.contains("texture") && commands.contains("model"),
@@ -1388,7 +1388,7 @@ class TexturePixelsTest : public QObject {
         QVERIFY2(client.exitCode() == 0, client.readAllStandardError().constData());
         const auto summary = QJsonDocument::fromJson(output.trimmed().split('\n').last()).object();
         QCOMPARE(summary["saved"].toString(), plain);
-        QCOMPARE(summary["tools"].toInt(), 45);
+        QCOMPARE(summary["tools"].toInt(), 49);
         QCOMPARE(summary["opened"].toString(), second);
         QCOMPARE(window.documents().all().size(), size_t(12));
         QCOMPARE(nova::EditorTestAccess::active(window), doc);

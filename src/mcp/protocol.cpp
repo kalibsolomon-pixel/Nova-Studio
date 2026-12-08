@@ -155,6 +155,33 @@ QJsonObject outputSchema(const QString &name) {
         add("minecraftVersion", "string");
         add("packFormat", QJsonArray{"integer", "null"});
         add("changeSummary", "object");
+    } else if (name == "nova.pack.migrate_plan") {
+        for (auto key : {"generation", "from", "to", "planId"})
+            add(key, "string");
+        add("baselineUsed", "boolean");
+        add("truncated", "boolean");
+        for (auto key : {"actions", "notes"})
+            add(key, "array");
+        add("counts", "object");
+        add("automatic", "integer");
+        add("filesInspected", "integer");
+    } else if (name == "nova.pack.migrate") {
+        for (auto key : {"from", "to"})
+            add(key, "string");
+        for (auto key : {"applied", "changed"})
+            add(key, "boolean");
+        add("journal", QJsonArray{"string", "null"});
+        add("counts", "object");
+        add("files", "array");
+        add("changeSummary", "object");
+    } else if (name == "nova.pack.fix") {
+        for (auto key : {"dryRun", "applied", "changed"})
+            add(key, "boolean");
+        for (auto key : {"fixes", "skipped", "files"})
+            add(key, "array");
+        add("counts", "object");
+        add("changeSummary", "object");
+        add("journal", QJsonArray{"string", "null"});
     } else if (name == "nova.asset.open") {
         for (auto key : {"assetId", "path", "documentId", "revision"})
             add(key, "string");
@@ -455,7 +482,7 @@ void addEditingTools(QJsonArray &list, const QJsonObject &token, const QJsonArra
             {"inputSchema", objectSchema(workflow, {"generation", "projectId", "stages"})},
             {"annotations", QJsonObject{{"readOnlyHint", plan}, {"openWorldHint", false}}}});
     }
-    const QStringList adjustments{"palette_remap", "gradient_map", "hue_saturation", "levels", "colorize",
+    const QStringList adjustments{"palette_remap", "gradient_map", "harmonize_palette", "hue_saturation", "levels", "colorize",
                                   "palette_map", "quantize", "brightness_contrast", "temperature_tint", "curves",
                                   "replace_color", "grayscale", "invert", "posterize", "alpha_threshold",
                                   "transparency_cleanup"};
@@ -628,6 +655,17 @@ void addCompactTextureTools(QJsonArray &list, const QJsonObject &token) {
                                                     "multiply: pixel alpha * stop alpha / 255.")},
          {"source", choice({"luma709"}, "The source value; only luma709 is supported.")}, {"region", region}},
         {"stops"});
+    add("nova.texture.harmonize_palette",
+        "Pull the colours of a texture toward a master palette in one edit, keeping alpha, transparent pixels and (by default "
+        "80%) each pixel's own lightness, so shading survives. Each pixel depends only on its own colour, so every frame of an "
+        "animated strip is treated alike. Take the palette from a hero texture (nova.texture.read paletteSummary) or from the "
+        "user's style notes. Edits the open document in memory; it is not saved.",
+        {{"palette", described(arrayField(color, 1, 64), "1-64 master colours #RRGGBB; alpha is ignored.")},
+         {"strength", described(integerField(0, 100), "How far each colour moves to its nearest palette colour, 100 (default) fully.")},
+         {"preserve_luminance", described(integerField(0, 100), "How much of each pixel's own lightness is kept, 80 (default); "
+                                          "100 changes only hue and chroma.")},
+         {"region", region}},
+        {"palette"});
     add("nova.texture.erase",
         "Make a region of the active layer transparent in one edit, clipped by the selection, like Nova's eraser: "
         "alpha * (255 - coverage) / 255; pixels reaching zero alpha are stored as #00000000. Never deletes files or "
@@ -747,11 +785,13 @@ QString toolTitle(const QString &name) {
         {"nova.drafts.list", "List open documents"}, {"nova.drafts.adopt", "Adopt open document"},
         {"nova.drafts.save", "Save document"}, {"nova.drafts.save_all", "Save all documents"},
         {"nova.texture.put_pixels", "Put pixels"}, {"nova.texture.palette_remap", "Remap colours"},
-        {"nova.texture.gradient_map", "Gradient map"}, {"nova.texture.erase", "Erase region"},
+        {"nova.texture.gradient_map", "Gradient map"}, {"nova.texture.harmonize_palette", "Harmonize palette"}, {"nova.texture.erase", "Erase region"},
         {"nova.vanilla.list", "List vanilla textures"}, {"nova.vanilla.texture", "Vanilla texture image"},
         {"nova.asset.relationships", "Explain asset use"}, {"nova.texture.read", "Read texture pixels"},
         {"nova.asset.open", "Open asset"}, {"nova.asset.close", "Close document"},
-        {"nova.pack.bootstrap", "Initialize pack"}, {"nova.texture.analyze", "Analyze textures"}};
+        {"nova.pack.bootstrap", "Initialize pack"}, {"nova.texture.analyze", "Analyze textures"},
+        {"nova.pack.fix", "Fix pack problems"}, {"nova.pack.migrate_plan", "Plan pack version migration"},
+        {"nova.pack.migrate", "Migrate pack version"}};
     return titles.value(name, name);
 }
 const QJsonArray &tools() {
@@ -906,6 +946,38 @@ const QJsonArray &tools() {
             "standard Minecraft texture folders if metadata is absent. Requires editing permission.",
             {{"generation", current}, {"projectId", project}, {"indexRevision", generation}, {"description", stringField(128)}},
             {"generation", "projectId", "indexRevision"}, false);
+        define("nova.pack.fix",
+            "Repair the pack problems that nova.pack.validate marks with an autofix: UVs outside 0-16, invalid "
+            "animation frame indices, a missing or malformed pack.mcmeta, backslashes in resource references and "
+            "(only with safe_only=false) unused texture variables. Edits saved files atomically and journals every "
+            "original so the user can undo; files with an open unsaved document are skipped. Use dry_run to preview. "
+            "Requires editing permission.",
+            {{"generation", current}, {"projectId", project},
+             {"dry_run", described(QJsonObject{{"type", "boolean"}}, "Report what would change without writing anything.")},
+             {"safe_only", described(QJsonObject{{"type", "boolean"}}, "true (default): apply only fixes marked safe.")},
+             {"fix_ids", described(arrayField(stringField(48, "^[a-z_]+$"), 1, 8), "Only these autofix ids, for example clamp_uv.")},
+             {"paths", described(arrayField(stringField(256, "^(pack\\.mcmeta|assets/[a-z0-9_.-]+/[a-z0-9_./-]+)$"), 1, 32),
+                                 "Only these saved pack files; defaults to the whole pack.")}},
+            {"generation", "projectId"}, false);
+        const auto migrateVersion = described(stringField(16, "^[0-9]{1,3}(\.[0-9]{1,3}){1,2}$"),
+                                              "A Minecraft Java version from Nova's registry, such as 26.1.");
+        const QJsonObject migrateFields{{"generation", current}, {"projectId", project},
+            {"target_version", migrateVersion},
+            {"source_version", described(migrateVersion, "The version the pack is written for; defaults to the one pack.mcmeta declares.")},
+            {"extend_range", described(QJsonObject{{"type", "boolean"}}, "Keep the lowest format the pack declares and extend the "
+                                       "range up to the target, instead of declaring only the target.")}};
+        define("nova.pack.migrate_plan",
+            "Dry run of moving the pack to another Minecraft version: pack.mcmeta format changes, version rules (such as "
+            "26.3 removing element shade), vanilla paths renamed between cached baselines with the references to them, and "
+            "files that need manual review. Writes nothing. Returns a planId for nova.pack.migrate.",
+            migrateFields, {"generation", "projectId", "target_version"}, true);
+        auto migrateApply = migrateFields;
+        migrateApply["plan_id"] = described(stringField(64, "^[a-f0-9]{64}$"), "The planId from nova.pack.migrate_plan of the same arguments.");
+        define("nova.pack.migrate",
+            "Apply exactly the plan nova.pack.migrate_plan returned (same arguments and planId). Each changed file is "
+            "journaled first, a failed step restores the pack, and the user can roll the run back in Nova. Files with an open "
+            "unsaved document are never changed. Requires editing permission.",
+            migrateApply, {"generation", "projectId", "target_version", "plan_id"}, false);
         add("nova.texture.analyze",
             "Check visible colours, luminance ramps, block tile edges and the frame layout against locally cached "
             "vanilla. Compare up to 16 pack textures for near duplicates. Uses the active draft frame or first "
@@ -1249,7 +1321,7 @@ const QJsonArray &toolDefinitions() { return tools(); }
 const QJsonArray &toolListing() { return listedTools(); }
 bool nativeTextureCommand(const QString &command) { return nativeTextureCommands().contains(command); }
 QString compactTextureCommand(const QString &tool) {
-    for (const auto name : {"put_pixels", "palette_remap", "gradient_map", "erase"})
+    for (const auto name : {"put_pixels", "palette_remap", "gradient_map", "harmonize_palette", "erase"})
         if (tool == QString("nova.texture.") + name)
             return name;
     return {};

@@ -5,6 +5,8 @@
 // registry operations, multi-step history, open and close) behaves as documented.
 // Synthetic packs only; nothing outside the temporary project is written.
 #include "window.h"
+#include "pack_fix.h"
+#include "version_migrator.h"
 #include "service.h"
 #include <QApplication>
 #include <QCryptographicHash>
@@ -249,11 +251,12 @@ class McpReliabilityTest : public QObject {
                                 "nova.uv.edit", "nova.edit.batch", "nova.edit.undo", "nova.edit.redo",
                                 "nova.workflow.execute", "nova.texture.adjust_bulk", "nova.asset.create",
                                 "nova.asset.open", "nova.asset.close", "nova.pack.bootstrap", "nova.drafts.adopt",
-                                "nova.drafts.save", "nova.drafts.save_all", "nova.texture.put_pixels",
-                                "nova.texture.palette_remap", "nova.texture.gradient_map", "nova.texture.erase"})
+                                "nova.drafts.save", "nova.drafts.save_all", "nova.pack.fix", "nova.texture.put_pixels",
+                                "nova.texture.palette_remap", "nova.texture.gradient_map", "nova.texture.erase",
+                                "nova.pack.migrate", "nova.texture.harmonize_palette"})
             QVERIFY2(!readOnlyTool(name), name);
         for (const auto name : {"nova.project.info", "nova.edit.preview", "nova.workflow.plan",
-                                "nova.edit.capabilities", "nova.drafts.list", "nova.texture.read"})
+                                "nova.edit.capabilities", "nova.drafts.list", "nova.texture.read", "nova.pack.migrate_plan"})
             QVERIFY2(readOnlyTool(name), name);
         for (const auto name : {"", "nova.future.tool", "nova.edit.future", "NOVA.PROJECT.INFO"})
             QVERIFY2(!readOnlyTool(name), name);
@@ -339,6 +342,217 @@ class McpReliabilityTest : public QObject {
         const auto created = preview("block/gone", false, "nova.asset.create");
         QVERIFY2(created["provisional"].toBool(), qPrintable(text(created)));
         QCOMPARE(fingerprint(root), before); // creation is an unsaved draft; nothing written to the pack
+    }
+
+    // nova.pack.fix is a mutation: it needs editing permission, previews with dry_run, applies the
+    // autofixes that pack.validate marks through journaled atomic writes, leaves findings that need
+    // review unless asked, and every batch can be undone from its journal.
+    void packFixTool() {
+        // moc cannot read a # inside a raw string, so the fixture spells it @.
+        write(root + "/assets/nova/models/block/bad.json",
+              QByteArray(R"({"textures":{"all":"nova:block/plain","spare":"nova:block/plain"},"elements":[{"from":[0,0,0],"to":[16,16,16],"faces":{"north":{"uv":[-2,0,16,20],"texture":"@all"}}}]})")
+                  .replace('@', '#'));
+        QElapsedTimer timer;
+        timer.start();
+        nova::Window window(root, {}, timer);
+        window.show();
+        QTRY_VERIFY(nova::EditorTestAccess::indexReady(window));
+        connectClient(window, true);
+        info();
+        // Read-only callers can already see which findings are repairable (and never a file path).
+        bool marked = false;
+        for (const QJsonValue &row : call("nova.pack.validate", {{"generation", scope["generation"]}})["diagnostics"].toArray())
+            if (row["code"] == "uv_bounds") {
+                marked = row["autofix"].toObject()["id"] == "clamp_uv" && row["autofix"].toObject()["safe"].toBool() &&
+                         !row["autofix"].toObject().contains("file");
+            }
+        QVERIFY(marked);
+        const auto before = fingerprint(root);
+        const auto badPath = root + "/assets/nova/models/block/bad.json";
+        auto uv = [&] {
+            QFile input(badPath);
+            return input.open(QIODevice::ReadOnly)
+                ? QJsonDocument::fromJson(input.readAll()).object()["elements"].toArray()[0].toObject()["faces"]
+                      .toObject()["north"].toObject()["uv"].toArray()
+                : QJsonArray{};
+        };
+
+        auto args = scope;
+        args["dry_run"] = true;
+        const auto dry = call("nova.pack.fix", args);
+        QVERIFY2(!dry.contains("error"), qPrintable(text(dry)));
+        QVERIFY(dry["dryRun"].toBool() && !dry["applied"].toBool());
+        QCOMPARE(dry["counts"].toObject()["planned"].toInt(), 1);
+        QCOMPARE(dry["fixes"].toArray()[0].toObject()["fix"].toString(), "clamp_uv");
+        QCOMPARE(dry["fixes"].toArray()[0].toObject()["status"].toString(), "planned");
+        // The unused texture variable needs review, so it is reported as skipped, not applied.
+        QCOMPARE(dry["skipped"].toArray().size(), 1);
+        QVERIFY(dry["skipped"].toArray()[0].toObject()["reason"].toString().startsWith("needs_review"));
+        QCOMPARE(fingerprint(root), before);
+        QVERIFY(!QFileInfo::exists(root + "/.nova/repairs"));
+
+        const auto applied = call("nova.pack.fix", scope);
+        QVERIFY2(!applied.contains("error"), qPrintable(text(applied)));
+        QVERIFY(applied["applied"].toBool());
+        QCOMPARE(applied["counts"].toObject()["applied"].toInt(), 1);
+        QVERIFY(applied["journal"].toString().startsWith(".nova/repairs/"));
+        QCOMPARE(uv(), (QJsonArray{0, 0, 16, 16}));
+        const auto first = applied["journal"].toString();
+        QTRY_VERIFY(nova::EditorTestAccess::indexReady(window));
+
+        // Nothing is left to fix safely: a repeat changes nothing.
+        const auto again = call("nova.pack.fix", scope);
+        QVERIFY2(!again.contains("error"), qPrintable(text(again)));
+        QVERIFY(!again["applied"].toBool());
+        QCOMPARE(again["counts"].toObject()["applied"].toInt(), 0);
+
+        // A path filter that names nothing repairable finds no fix; an unknown path is refused.
+        auto filtered = scope;
+        filtered["paths"] = QJsonArray{"pack.mcmeta"};
+        QCOMPARE(call("nova.pack.fix", filtered)["fixes"].toArray().size(), 0);
+        filtered["paths"] = QJsonArray{"assets/nova/models/block/none.json"};
+        QCOMPARE(code(call("nova.pack.fix", filtered)), "asset_not_found");
+
+        // Fixes that need review are applied only on request.
+        auto all = scope;
+        all["safe_only"] = false;
+        const auto review = call("nova.pack.fix", all);
+        QVERIFY2(!review.contains("error"), qPrintable(text(review)));
+        QCOMPARE(review["fixes"].toArray()[0].toObject()["fix"].toString(), "remove_unused_textures");
+        QVERIFY(!review["fixes"].toArray()[0].toObject()["safe"].toBool());
+        QFile input(badPath);
+        QVERIFY(input.open(QIODevice::ReadOnly));
+        QVERIFY(!QJsonDocument::fromJson(input.readAll()).object()["textures"].toObject().contains("spare"));
+        input.close();
+
+        // Journals undo newest first; the newest is also what the Problems panel offers.
+        QCOMPARE(nova::mc::latestFixJournal(root), review["journal"].toString());
+        QString error;
+        QVERIFY2(!nova::mc::undoFixes(root, first, &error), "the older batch is blocked by the newer edit");
+        QVERIFY2(nova::mc::undoFixes(root, review["journal"].toString(), &error), qPrintable(error));
+        QVERIFY2(nova::mc::undoFixes(root, first, &error), qPrintable(error));
+        QCOMPARE(fingerprint(root), before);
+    }
+    // The pack version migrator over MCP: a read-only connection can plan, and applying needs editing.
+    void packMigrationPlanIsReadOnly() {
+        QElapsedTimer timer;
+        timer.start();
+        nova::Window window(root, {}, timer);
+        window.show();
+        QTRY_VERIFY(nova::EditorTestAccess::indexReady(window));
+        connectClient(window, false); // a read-only connection can plan
+        info();
+        const auto before = fingerprint(root);
+        auto args = scope;
+        args["target_version"] = "26.1";
+        const auto plan = call("nova.pack.migrate_plan", args);
+        QVERIFY2(!plan.contains("error"), qPrintable(text(plan)));
+        QCOMPARE(plan["from"].toString(), "1.21.11"); // detected from pack.mcmeta
+        QCOMPARE(plan["to"].toString(), "26.1");
+        QCOMPARE(plan["counts"].toObject()["update_metadata"].toInt(), 1);
+        QCOMPARE(plan["automatic"].toInt(), 1);
+        QCOMPARE(plan["planId"].toString().size(), 64);
+        QCOMPARE(plan["actions"].toArray()[0].toObject()["file"].toString(), "pack.mcmeta");
+        QCOMPARE(fingerprint(root), before);
+        QVERIFY(!QFileInfo::exists(root + "/.nova/migrations"));
+        // Applying needs editing permission, whatever the plan says.
+        auto apply = args;
+        apply["plan_id"] = plan["planId"];
+        QCOMPARE(code(call("nova.pack.migrate", apply)), "permission_denied");
+        QCOMPARE(code(call("nova.pack.migrate_plan", {{"generation", scope["generation"]}, {"projectId", scope["projectId"]},
+                                                        {"target_version", "9.9"}})), "unsupported_version");
+    }
+    // Applying runs exactly the plan that was reviewed, journals it, and can be rolled back.
+    void packMigrationTools() {
+        QElapsedTimer timer;
+        timer.start();
+        nova::Window window(root, {}, timer);
+        window.show();
+        QTRY_VERIFY(nova::EditorTestAccess::indexReady(window));
+        connectClient(window, true);
+        info();
+        const auto before = fingerprint(root);
+        auto args = scope;
+        args["target_version"] = "26.1";
+        const auto plan = call("nova.pack.migrate_plan", args);
+        QVERIFY2(!plan.contains("error"), qPrintable(text(plan)));
+        auto apply = args;
+        apply["plan_id"] = plan["planId"];
+        auto stale = apply;
+        stale["plan_id"] = QString(64, 'a');
+        QCOMPARE(code(call("nova.pack.migrate", stale)), "stale_plan"); // not the plan that was reviewed
+        QCOMPARE(fingerprint(root), before);
+        const auto done = call("nova.pack.migrate", apply);
+        QVERIFY2(!done.contains("error"), qPrintable(text(done)));
+        QVERIFY(done["applied"].toBool());
+        QVERIFY(done["journal"].toString().startsWith(".nova/migrations/"));
+        QCOMPARE(done["to"].toString(), "26.1");
+        QFile metadata(root + "/pack.mcmeta");
+        QVERIFY(metadata.open(QIODevice::ReadOnly));
+        QCOMPARE(QJsonDocument::fromJson(metadata.readAll()).object()["pack"].toObject()["pack_format"].toInt(), 84);
+        metadata.close();
+        QTRY_VERIFY(nova::EditorTestAccess::indexReady(window));
+        // The pack changed, so the reviewed plan no longer matches: a repeat is refused, not re-run.
+        QCOMPARE(code(call("nova.pack.migrate", apply)), "stale_plan");
+        // The user (or a test) rolls the run back from its journal.
+        QString error;
+        QVERIFY2(nova::migrate::rollbackMigration(root, done["journal"].toString(), &error), qPrintable(error));
+        QCOMPARE(fingerprint(root), before);
+    }
+    // nova.texture.harmonize_palette is a compact edit: one native history step on an open texture.
+    void harmonizeTool() {
+        QElapsedTimer timer;
+        timer.start();
+        nova::Window window(root, {}, timer);
+        window.show();
+        QTRY_VERIFY(nova::EditorTestAccess::indexReady(window));
+        connectClient(window, true);
+        info();
+        const auto plain = assetIds()["assets/nova/textures/block/plain.png"];
+        QVERIFY(!plain.isEmpty());
+        auto open = scope;
+        open["assetId"] = plain;
+        const auto opened = call("nova.asset.open", open);
+        QVERIFY2(!opened.contains("error"), qPrintable(text(opened)));
+        const auto doc = openDocument(window, "plain.png");
+        QVERIFY(doc);
+        const auto before = doc->image.pixelColor(3, 3);
+        auto args = target(plain, opened["revision"]);
+        args["palette"] = QJsonArray{"#2080C0"};
+        args["strength"] = 100;
+        args["preserve_luminance"] = 0;
+        const auto result = call("nova.texture.harmonize_palette", args);
+        QVERIFY2(!result.contains("error"), qPrintable(text(result)));
+        QCOMPARE(result["pixelsChanged"].toInt(), 256);
+        QVERIFY(result["undoAvailable"].toBool());
+        QCOMPARE(doc->image.pixelColor(3, 3), QColor(0x20, 0x80, 0xC0));
+        // Bad arguments are named by their JSON pointer and change nothing.
+        auto bad = target(plain, result["revision"]);
+        bad["palette"] = QJsonArray{"blue"};
+        const auto refused = call("nova.texture.harmonize_palette", bad);
+        QCOMPARE(code(refused), "invalid_arguments");
+        QCOMPARE(doc->image.pixelColor(3, 3), QColor(0x20, 0x80, 0xC0));
+        const auto undone = call("nova.edit.undo", target(plain, result["revision"]));
+        QVERIFY2(!undone.contains("error"), qPrintable(text(undone)));
+        QCOMPARE(doc->image.pixelColor(3, 3), before);
+    }
+    void packFixNeedsEditingPermission() {
+        write(root + "/assets/nova/models/block/bad.json",
+              QByteArray(R"({"textures":{"all":"nova:block/plain"},"elements":[{"from":[0,0,0],"to":[16,16,16],"faces":{"north":{"uv":[-2,0,16,20],"texture":"@all"}}}]})")
+                  .replace('@', '#'));
+        QElapsedTimer timer;
+        timer.start();
+        nova::Window window(root, {}, timer);
+        window.show();
+        QTRY_VERIFY(nova::EditorTestAccess::indexReady(window));
+        connectClient(window, false);
+        info();
+        const auto before = fingerprint(root);
+        QCOMPARE(code(call("nova.pack.fix", scope)), "permission_denied");
+        auto args = scope;
+        args["dry_run"] = true;
+        QCOMPARE(code(call("nova.pack.fix", args)), "permission_denied"); // a preview is part of the mutation tool
+        QCOMPARE(fingerprint(root), before);
     }
 
     // Parallel calls wait in order instead of being refused. A canceled waiting call is dropped

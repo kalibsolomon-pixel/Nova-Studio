@@ -101,6 +101,20 @@ ResourceTools::ResourceTools(QWidget *p) : QWidget(p) {
     open->setEnabled(false);
     actions->addWidget(open);
     actions->addStretch();
+    fixOne = new QPushButton("Fix");
+    fixOne->setObjectName("fixProblem");
+    fixOne->setToolTip("Apply this finding's autofix. The original is journaled and can be undone.");
+    actions->addWidget(fixOne);
+    fixAll = new QPushButton("Fix All Safe");
+    fixAll->setObjectName("fixAllSafe");
+    fixAll->setToolTip("Apply every autofix marked safe. Fixes that need review are left for you.");
+    actions->addWidget(fixAll);
+    undoFix = new QPushButton("Undo last fix");
+    undoFix->setObjectName("undoLastFix");
+    actions->addWidget(undoFix);
+    fixOne->setEnabled(false);
+    fixAll->setEnabled(false);
+    undoFix->setEnabled(false);
     repair = new QPushButton("Preview repair…");
     repair->setObjectName("previewRepair");
     actions->addWidget(repair);
@@ -131,6 +145,9 @@ ResourceTools::ResourceTools(QWidget *p) : QWidget(p) {
     });
     QObject::connect(problems, &QTreeWidget::itemActivated, this, [this] { open->click(); });
     QObject::connect(repair, &QPushButton::clicked, this, &ResourceTools::fix);
+    QObject::connect(fixOne, &QPushButton::clicked, this, &ResourceTools::fixSelected);
+    QObject::connect(fixAll, &QPushButton::clicked, this, &ResourceTools::fixAllSafe);
+    QObject::connect(undoFix, &QPushButton::clicked, this, &ResourceTools::undoLastFix);
     QObject::connect(exportText, &QPushButton::clicked, this, [this] { exportReport(false); });
     QObject::connect(exportJson, &QPushButton::clicked, this, [this] { exportReport(true); });
 }
@@ -171,6 +188,8 @@ void ResourceTools::validate() {
     run->setEnabled(false);
     cancelButton->setEnabled(true);
     repair->setEnabled(false);
+    fixOne->setEnabled(false);
+    fixAll->setEnabled(false);
     exportText->setEnabled(false);
     exportJson->setEnabled(false);
     status->setText("Validating… cancellation is available.");
@@ -211,6 +230,7 @@ void ResourceTools::validate() {
         populate();
         exportText->setEnabled(true);
         exportJson->setEnabled(true);
+        refreshAutofixes();
         status->setText(QString("%1 files · %2 issues · %3 ms · %4 cached%5%6")
                             .arg(report.files)
                             .arg(report.diagnostics.size())
@@ -287,6 +307,7 @@ void ResourceTools::select() {
     auto i = problems->currentItem();
     open->setEnabled(false);
     repair->setEnabled(false);
+    fixOne->setEnabled(false);
     if (!i) {
         detail->hide();
         return;
@@ -306,6 +327,94 @@ void ResourceTools::select() {
                     (d.affected.isEmpty() ? "" : "\nAffected: " + d.affected.join(", ")));
     detail->show();
     repair->setEnabled(!watcher && !d.replacement.isEmpty());
+    fixOne->setEnabled(!watcher && d.fix.valid() && !d.replacement.isEmpty());
+    if (d.fix.valid())
+        detail->setText(detail->text() + "\nAutofix: " + d.fix.description + (d.fix.safe ? " (safe)" : " (review first)"));
+}
+void ResourceTools::refreshAutofixes() {
+    bool anySafe = false;
+    for (const auto &d : report.diagnostics)
+        anySafe |= d.fix.valid() && d.fix.safe && !d.replacement.isEmpty();
+    fixAll->setEnabled(!watcher && anySafe);
+    undoFix->setEnabled(!reportRoot.isEmpty() && !mc::latestFixJournal(reportRoot).isEmpty());
+}
+void ResourceTools::applyAutofixes(const QVector<int> &findings, const QString &what) {
+    if (findings.isEmpty() || !context || context().root != reportRoot)
+        return;
+    QVector<mc::Diagnostic> chosen;
+    for (const auto index : findings)
+        chosen.append(report.diagnostics[index]);
+    const auto batch = mc::applyFixes(reportRoot, chosen);
+    if (!batch.complete) {
+        status->setText("Nothing was changed: " + (batch.error.isEmpty() ? QString("the fixes no longer apply; validate again") : batch.error));
+        return;
+    }
+    const int applied = batch.count("applied"), failed = batch.count("failed");
+    status->setText(QString("%1: %2 fix(es) applied%3 · Undo last fix restores the originals")
+                        .arg(what).arg(applied).arg(failed ? QString(" · %1 not applicable").arg(failed) : QString()));
+    if (applied) {
+        engine = {};
+        if (changed)
+            changed(batch.files);
+        // Show what is left once the index has seen the new files.
+        QTimer::singleShot(400, this, [this, root = reportRoot] {
+            if (!watcher && context && context().root == root)
+                validate();
+        });
+    }
+    refreshAutofixes();
+}
+void ResourceTools::fixSelected() {
+    auto i = problems->currentItem();
+    if (!i || i->data(0, MinecraftAssetRole).isValid())
+        return;
+    const int index = i->data(0, Qt::UserRole).toInt();
+    const auto &d = report.diagnostics[index];
+    if (!d.fix.valid() || d.replacement.isEmpty())
+        return;
+    if (!d.fix.safe &&
+        QMessageBox::question(this, "Review this fix", d.fix.description + "\n\n" + d.file +
+                              "\nThis fix can change how the pack behaves. Apply it? It can be undone.",
+                              QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel) != QMessageBox::Yes)
+        return;
+    applyAutofixes({index}, d.fix.description);
+}
+void ResourceTools::fixAllSafe() {
+    QVector<int> findings;
+    for (int i = 0; i < report.diagnostics.size(); ++i) {
+        const auto &d = report.diagnostics[i];
+        if (d.fix.valid() && d.fix.safe && !d.replacement.isEmpty())
+            findings.append(i);
+    }
+    if (findings.isEmpty())
+        return;
+    if (QMessageBox::question(this, "Fix all safe problems",
+                              QString("Apply %1 safe fix(es)? Originals are journaled and \"Undo last fix\" restores them.")
+                                  .arg(findings.size()),
+                              QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Yes) != QMessageBox::Yes)
+        return;
+    applyAutofixes(findings, "Fix All Safe");
+}
+void ResourceTools::undoLastFix() {
+    const auto journal = mc::latestFixJournal(reportRoot);
+    if (journal.isEmpty())
+        return;
+    if (QMessageBox::question(this, "Undo last fix",
+                              "Restore the files changed by the last fix? Files edited since then are left alone and "
+                              "the undo stops.",
+                              QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel) != QMessageBox::Yes)
+        return;
+    QString error;
+    QStringList files;
+    if (!mc::undoFixes(reportRoot, journal, &error, &files)) {
+        status->setText("Undo stopped: " + error);
+        return;
+    }
+    status->setText("Last fix undone");
+    engine = {};
+    if (changed)
+        changed(files);
+    refreshAutofixes();
 }
 void ResourceTools::fix() {
     auto i = problems->currentItem();

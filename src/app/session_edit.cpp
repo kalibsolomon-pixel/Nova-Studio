@@ -420,7 +420,7 @@ bool DocumentSession::execute(const std::shared_ptr<Document> &doc, const QJsonO
     if (texture::compactCommand(command)) {
         // Compact texture edits: computed for one layer, then committed as one native pixel
         // replacement. put_pixels and erase paint, so like fill_rect they need the active layer;
-        // palette_remap and gradient_map are adjustments and may target any visible layer.
+        // palette_remap, gradient_map and harmonize_palette are adjustments and may target any visible layer.
         const auto target = doc->layer(layer);
         if (!target) {
             if (error)
@@ -439,7 +439,8 @@ bool DocumentSession::execute(const std::shared_ptr<Document> &doc, const QJsonO
             return false;
         }
         static const QMap<QString, QString> labels{{"put_pixels", "Put Pixels"}, {"palette_remap", "Palette Remap"},
-                                                   {"gradient_map", "Gradient Map"}, {"erase", "Erase"}};
+                                                   {"gradient_map", "Gradient Map"}, {"harmonize_palette", "Harmonize Palette"},
+                                                   {"erase", "Erase"}};
         return replacePixels(doc, layer, pixels, labels.value(command), error);
     }
     if (command == "fill")

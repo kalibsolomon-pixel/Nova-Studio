@@ -49,7 +49,7 @@ const QSet<QString> &nativeOperations() {
     static const QSet<QString> ids{"brightness_contrast", "hue_saturation", "exposure", "gamma",
                                    "temperature_tint", "levels", "curves", "channels",
                                    "replace_color", "grayscale", "invert", "colorize", "posterize",
-                                   "quantize", "palette_map", "alpha_threshold",
+                                   "quantize", "palette_map", "harmonize_palette", "alpha_threshold",
                                    "directional_shading", "flip", "rotate", "image_flip",
                                    "image_rotate", "resize_image"};
     return ids;

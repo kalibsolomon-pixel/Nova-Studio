@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "texture_edit.h"
 #include "imageops.h"
+#include "palette_harmonizer.h"
 #include <QJsonArray>
 #include <algorithm>
 #include <vector>
@@ -225,6 +226,27 @@ Failure decode(const QJsonObject &args, QSize canvas, Gradient *out) {
     return {};
 }
 
+struct Harmonize {
+    QRect rect;
+    harmonize::Settings settings;
+};
+Failure decode(const QJsonObject &args, QSize canvas, Harmonize *out) {
+    Failure failure;
+    QJsonArray palette;
+    if (!list(args, "palette", 1, MaxHarmonizePalette, &palette, &failure) ||
+        !integer(args, "strength", 0, 100, &out->settings.strength, &failure, {}, 100) ||
+        !integer(args, "preserve_luminance", 0, 100, &out->settings.luminance, &failure, {}, 80) ||
+        !optionalRegion(args, canvas, &out->rect, &failure))
+        return failure;
+    for (qsizetype i = 0; i < palette.size(); ++i) {
+        QRgb rgba = 0;
+        if (!color(palette[i], QString("/palette/%1").arg(i), &rgba, nullptr, &failure))
+            return failure;
+        out->settings.palette.push_back(rgba);
+    }
+    return {};
+}
+
 struct Erase {
     QRect rect;
     int strength = 255;
@@ -283,7 +305,8 @@ bool parseColor(const QString &text, QRgb *color, bool *withAlpha) {
     return true;
 }
 bool compactCommand(const QString &command) {
-    return command == "put_pixels" || command == "palette_remap" || command == "gradient_map" || command == "erase";
+    return command == "put_pixels" || command == "palette_remap" || command == "gradient_map" ||
+           command == "harmonize_palette" || command == "erase";
 }
 QRect region(const QString &command, const QJsonObject &args, QSize canvas) {
     QRect rect;
@@ -303,6 +326,10 @@ Failure validate(const QString &command, const QJsonObject &args, QSize canvas) 
     }
     if (command == "gradient_map") {
         Gradient edit;
+        return decode(args, canvas, &edit);
+    }
+    if (command == "harmonize_palette") {
+        Harmonize edit;
         return decode(args, canvas, &edit);
     }
     if (command == "erase") {
@@ -382,6 +409,17 @@ Failure apply(const QString &command, const QJsonObject &args, const QImage &lay
             const int alpha = edit.multiply ? (qAlpha(c) * qAlpha(g) + 127) / 255 : qAlpha(c);
             return stored(qRgba(qRed(g), qGreen(g), qBlue(g), alpha));
         });
+        *out = mixed(source, processed, selection, edit.rect);
+        return {};
+    }
+    if (command == "harmonize_palette") {
+        Harmonize edit;
+        if (const auto failure = decode(args, source.size(), &edit); !failure.ok())
+            return failure;
+        // Each pixel depends only on its own colour, so frames of an animated strip stay consistent;
+        // transparent pixels and every alpha value are kept.
+        harmonize::Mapper mapper(edit.settings);
+        const auto processed = mapRegion(source, edit.rect, [&](QRgb c, int, int) { return mapper.map(c); });
         *out = mixed(source, processed, selection, edit.rect);
         return {};
     }

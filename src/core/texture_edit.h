@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Compact texture edits for automation (MCP Phase 2): palette-indexed pixel writes, palette
-// remapping, gradient mapping and erasing. Each function decodes and validates its JSON arguments
+// remapping, gradient mapping, palette harmonizing and erasing. Each function decodes and validates its JSON arguments
 // against the canvas before computing anything, then returns new pixels for one layer. Callers
 // commit that result through Document::replaceLayerPixels, so undo, recovery and drafts are the
 // editor's own. All colour arithmetic is integer, on straight-alpha 8-bit encoded sRGB channels.
@@ -12,6 +12,7 @@
 namespace nova::texture {
 constexpr int MaxPalette = 62;      // one index character per pixel
 constexpr int MaxMappings = 64;
+constexpr int MaxHarmonizePalette = 64; // nova::harmonize::MaxPaletteColors
 constexpr int MaxStops = 16;
 constexpr int MaxSide = 256;        // the MCP editing dimension limit
 constexpr qint64 MaxPixels = qint64(MaxSide) * MaxSide;

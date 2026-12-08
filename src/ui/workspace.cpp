@@ -280,7 +280,7 @@ void Window::organizeMenus() {
     if (auto resources = findChild<QMenu *>("menu-Resources"))
         resources->insertAction(findChild<QAction *>("processModelTextures"), findChild<QAction *>("batchProcessorCommand"));
     for (const char *name : {"menu-File", "menu-Edit", "menu-Image", "menu-Transform", "menu-Select", "menu-Effects",
-                             "animationMenu", "menu-Resources", "menu-View", "menu-Help"})
+                             "animationMenu", "menu-Resources", "menu-Tools", "menu-View", "menu-Help"})
         if (auto menu = findChild<QMenu *>(name)) {
             menuBar()->removeAction(menu->menuAction());
             menuBar()->addAction(menu->menuAction());

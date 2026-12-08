@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include "creation.h"
+#include "pack_fix.h"
 #include <QDateTime>
 namespace nova::mc {
 enum class Severity { Error, Warning, Information, Unsupported };
@@ -12,6 +13,9 @@ struct Diagnostic {
     int line = 0;
     QJsonObject
         replacement; // complete unknown-field-preserving proposal, only for deterministic repairs
+    // Structured repair, set for the lint findings Nova can fix. replacement previews it for this
+    // finding alone; applyFixes() recomputes it so several fixes to one file compose.
+    AutoFix fix;
     Revision revision;
     QJsonObject json() const;
 };

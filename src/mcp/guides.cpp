@@ -72,7 +72,8 @@ const Entry entries[] = {
      "## In Nova\n"
      "- `nova.assets.context` lists direct and reverse references.\n"
      "- `nova.asset.preview_image` with view `uv` shows a model face's mapping.\n"
-     "- `nova.pack.validate` checks references and metadata, including open unsaved documents.\n"},
+     "- `nova.pack.validate` checks references and metadata, including open unsaved documents. A finding with an "
+     "`autofix` can be repaired by `nova.pack.fix` (use `dry_run` first; the originals are journaled).\n"},
     {"armor", "Armor: item icons, worn textures and equipment",
      "Armor has two separate looks. Changing one does not change the other.\n\n"
      "## Inventory icon\n"
