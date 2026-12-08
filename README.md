@@ -6,7 +6,7 @@
 
 **A native C++20 / Qt6 desktop IDE for Minecraft Java Edition resource packs.**
 
-[![Release](https://img.shields.io/badge/release-v0.1.3-7c6ef6?style=flat-square)](docs/release/RELEASE_NOTES.md)
+[![Release](https://img.shields.io/badge/release-v0.2.0-7c6ef6?style=flat-square)](docs/release/RELEASE_NOTES.md)
 [![Platform](https://img.shields.io/badge/platform-Windows%2011%20x64-0078d4?style=flat-square)](docs/release/INSTALLATION.md)
 [![Stack](https://img.shields.io/badge/stack-C%2B%2B20%20%C2%B7%20Qt%206.12%20%C2%B7%20OpenGL-38bdf8?style=flat-square)](docs/release/BUILDING.md)
 [![Vanilla Parity](https://img.shields.io/badge/vanilla%20GUI%20parity-99.3%25%20(1%2C493%2F1%2C504)-34d399?style=flat-square)](docs/release/MODEL_PREVIEW.md)
@@ -22,7 +22,7 @@
 
 Nova Studio brings **layered pixel art**, **animated `.png.mcmeta` timelines**, **game-accurate 3D model & UV preview**, **sparse Vanilla Baseline browsing**, **live Fabric in-game testing**, and **opt-in local AI agents (MCP & ACP)** together into one fast, native Windows 11 desktop application.
 
-Version `0.1.3` is the current release (with built-in GitHub update checks and SHA-256 verified installs). Keep backups of resource packs you care about, and review [known limitations](docs/release/KNOWN_LIMITATIONS.md).
+Version `0.2.0` is the current release (with built-in GitHub update checks and SHA-256 verified installs). Keep backups of resource packs you care about, and review [known limitations](docs/release/KNOWN_LIMITATIONS.md).
 
 <p align="center">
   <img src="docs/images/showcase-workspace.png" alt="Nova Studio 0.1.3 editing a vanilla bookshelf texture with live 3D OpenGL block preview and Vanilla Baseline active" width="100%">
@@ -149,7 +149,7 @@ Reproduce locally with `nova-studio.exe --bench <pack> --output <json>`, `script
 | [MCP & ACP setup](docs/release/MCP_SETUP.md) | Connecting Claude Desktop, Claude Code, Codex, OpenCode, or Antigravity |
 | [MCP tool references](docs/release/MCP_TEXTURE_TOOLS.md) | Exact schemas for [texture tools](docs/release/MCP_TEXTURE_TOOLS.md) and [asset tools](docs/release/MCP_ASSET_TOOLS.md) |
 | [Known limitations](docs/release/KNOWN_LIMITATIONS.md) | Platform scope, unsigned binary notes, and unsupported renderers |
-| [Release notes](docs/release/RELEASE_NOTES.md) | Changelog through `0.1.3` |
+| [Release notes](docs/release/RELEASE_NOTES.md) | Changelog through `0.2.0` |
 | [Building from source](docs/release/BUILDING.md) | Toolchain, build, tests, and packaging |
 | [Source correspondence](docs/release/SOURCE_CORRESPONDENCE.md) | Exact candidate commit, archives, hashes, and runtime source |
 | [Public-source preparation](docs/release/PUBLIC_SOURCE_PREPARATION.md) | Provenance, privacy scope, deletions, and review records |

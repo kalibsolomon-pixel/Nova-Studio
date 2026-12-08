@@ -1,4 +1,4 @@
-# Nova Studio 0.1.3 — release notes
+# Nova Studio 0.2.0 — release notes
 
 Nova Studio is a Windows editor for Minecraft Java Edition resource packs. Keep backups of packs
 you care about. See [known limitations](KNOWN_LIMITATIONS.md) for the supported scope and test coverage.
@@ -6,6 +6,36 @@ you care about. See [known limitations](KNOWN_LIMITATIONS.md) for the supported 
 **NOT AN OFFICIAL MINECRAFT PRODUCT. NOT APPROVED BY OR ASSOCIATED WITH MOJANG OR MICROSOFT.**
 Nova Studio is developed and published by the Nova Studio contributors. Minecraft is a trademark
 of Mojang AB and Microsoft Corporation. Nova Studio contains no Minecraft game assets.
+
+## What's new in 0.2.0
+
+Pack workflows & authoring
+- **Actionable pack lint & autofix:** fixable Problems panel findings now offer one-click **Fix**,
+  **Fix All Safe**, and **Undo last fix** for UV bounds clamping, `.png.mcmeta` animation frame
+  index trimming, `pack.mcmeta` creation/repair, backslash path normalization, and unused texture
+  variable cleanup. Also exposed to agents via `nova.pack.fix` and `autofix` metadata on
+  `nova.pack.validate`.
+- **Journaled Minecraft version migrator:** **Resources › Migrate Pack Version…** builds a dry-run
+  plan across `1.21.11`, `26.1`, and `26.3` (`pack.mcmeta` format updates, 26.3 `shade` rules, and
+  baseline-verified path moves) with transactional execution and rollback, plus
+  `nova.pack.migrate_plan` and `nova.pack.migrate` for agents.
+- **Namespace Palette Harmonizer:** **Tools › Palette Harmonizer…** extracts a cohesive Lab k-means
+  master palette from hero textures and remaps batches of textures while preserving alpha and
+  animation strips, backed by the `harmonize_palette` operation and `nova.texture.harmonize_palette`.
+
+Testing & AI agent governance
+- **Live Sync & Compare (closed loop):** optional **Live Sync & Compare** toggle in Test in
+  Minecraft chains save → sync → reload → companion icon capture and opens a non-modal side-by-side
+  drift comparison (Nova Preview, Live Minecraft, and Drift Heatmap).
+- **Agent Changes review queue:** new **View › Panels › Agent Changes** dock groups MCP agent edits
+  and ACP edit permission requests with before/after thumbnails, per-asset Accept/Reject, and
+  single-group Undo/Redo.
+
+Reliability & performance
+- Hardened MCP read-only mode to an explicit tool allowlist, rotated `studio.log` cleanly at 1 MiB,
+  cleaned up failed in-place batch backups, rejected Windows reserved device names in batch outputs,
+  rewound non-looping animations on replay, preserved malformed `options.txt` `resourcePacks:`
+  lines, and sped up hot image loops, recovery snapshot listing, and 3D partial texture uploads.
 
 ## What's new in 0.1.3
 
