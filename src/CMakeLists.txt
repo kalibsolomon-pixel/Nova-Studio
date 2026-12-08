@@ -38,7 +38,9 @@ add_library(nova-testing STATIC
   testing/fabric_workspace.cpp testing/fabric_workspace.h
   testing/process_tree.cpp testing/process_tree.h
   testing/fabric_runtime.cpp testing/fabric_runtime.h
-  testing/companion.cpp testing/companion.h)
+  testing/companion.cpp testing/companion.h
+  # Live Sync & Compare: save, sync, reload, capture and pixel drift.
+  testing/closed_loop.cpp testing/closed_loop.h)
 target_include_directories(nova-testing PUBLIC testing)
 target_link_libraries(nova-testing PUBLIC nova-application Qt6::Network Qt6::Concurrent)
 # QZipReader (private, pinned Qt 6.12.0) reads mod jars and the JDK archive.
@@ -76,7 +78,8 @@ if(WIN32)
 endif()
 add_library(nova-mcp-service STATIC
   mcp/inspection.cpp mcp/inspection.h mcp/scope.cpp mcp/scope.h mcp/service.cpp mcp/service.h
-  mcp/sources.cpp mcp/sources.h mcp/relationships.cpp mcp/relationships.h mcp/vanilla_access.cpp mcp/vanilla_access.h mcp/fix_tool.cpp mcp/fix_tool.h mcp/migration_tool.cpp mcp/migration_tool.h)
+  mcp/sources.cpp mcp/sources.h mcp/relationships.cpp mcp/relationships.h mcp/vanilla_access.cpp mcp/vanilla_access.h mcp/fix_tool.cpp mcp/fix_tool.h mcp/migration_tool.cpp mcp/migration_tool.h
+  mcp/changeset.cpp mcp/changeset.h)
 target_link_libraries(nova-mcp-service PUBLIC nova-mcp-protocol nova-models Qt6::Network Qt6::Concurrent
   PRIVATE nova-application nova-vanilla)
 # Phase 4-G: MCP client (AI agent) detection and configuration for onboarding.
@@ -124,6 +127,7 @@ add_library(nova-workspace STATIC
   ui/mcp_access.cpp ui/mcp_setup.cpp ui/mcp_setup.h ui/agent_session.cpp ui/agent_conversation.cpp ui/agent_conversation.h
   ui/search.cpp ui/search.h
   ui/workflow_review.cpp
+  ui/agent_changes.cpp ui/changeset_review.cpp ui/changeset_review.h
   ui/model_materials.cpp
   ui/refinements.cpp
   ui/support.cpp ui/updater.cpp ui/updater.h
@@ -137,6 +141,7 @@ add_library(nova-workspace STATIC
   ui/minecraft_testing.cpp ui/minecraft_testing.h
   ui/fabric_testing.cpp ui/fabric_testing.h
   ui/icon_parity.cpp ui/icon_parity.h
+  ui/closed_loop_panel.cpp ui/closed_loop_panel.h
   ui/window.cpp ui/window.h ui/saving.cpp ui/animation_ui.cpp ui/timeline.cpp ui/timeline.h ui/layers.cpp ui/layers.h ui/tools.cpp ui/tools.h ui/panels.cpp ui/panels.h ui/opdialog.cpp ui/opdialog.h ui/editor.cpp ui/batchdialog.cpp ui/batchdialog.h ui/safety.cpp ui/indexing.cpp ui/performance.cpp ui/projectdialogs.cpp ui/projectdialogs.h app/metrics.cpp app/metrics.h)
 target_include_directories(nova-workspace PUBLIC app assets rendering ui)
 target_link_libraries(nova-workspace PUBLIC nova-diagnostics nova-core nova-application nova-asset-index nova-models nova-testing nova-vanilla Qt6::Widgets Qt6::OpenGLWidgets Qt6::OpenGL Qt6::Concurrent)

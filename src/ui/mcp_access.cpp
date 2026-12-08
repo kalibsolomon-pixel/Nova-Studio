@@ -880,7 +880,7 @@ void Window::ensureMcpService() {
                 [this](const QElapsedTimer &timer) { metrics.record("mcp_response_json_queue", timer); });
         connect(mcpService, &mcp::Service::editSnapshotTaken, this,
                 [this](const QElapsedTimer &timer) { metrics.record("mcp_edit_dispatch_snapshot", timer); });
-        mcpService->setEditHandler([this](const mcp::Snapshot &snapshot, const mcp::Request &request,
+        const auto handleEdit = [this](const mcp::Snapshot &snapshot, const mcp::Request &request,
                                           bool editing, mcp::Service::Commit &commit) -> QJsonObject {
             using mcp::toolError;
             if (request.tool.startsWith("nova.drafts."))
@@ -1863,6 +1863,13 @@ void Window::ensureMcpService() {
                 return response;
             };
             return {};
+        };
+        // Every committed edit also joins the agent changeset review queue (Agent Changes).
+        mcpService->setEditHandler([this, handleEdit](const mcp::Snapshot &snapshot, const mcp::Request &request,
+                                                      bool editing, mcp::Service::Commit &commit) {
+            auto result = handleEdit(snapshot, request, editing, commit);
+            trackAgentChange(snapshot, request, commit);
+            return result;
         });
     }
 }

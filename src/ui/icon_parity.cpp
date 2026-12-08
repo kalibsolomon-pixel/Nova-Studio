@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "icon_parity.h"
 #include "assets.h"
+#include "closed_loop.h"
 #include "companion.h"
 #include "models.h"
 #include "theme.h"
@@ -14,12 +15,12 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLabel>
-#include <QPainter>
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QTableWidget>
 #include <QUrl>
 #include <QVBoxLayout>
+#include <utility>
 
 namespace nova {
 namespace {
@@ -37,33 +38,9 @@ QLabel *picture(const QImage &image) {
 } // namespace
 
 IconComparison compareIcons(const QImage &nova, const QImage &minecraft, const QColor &background, int tolerance) {
-    IconComparison result;
-    result.minecraft = minecraft.convertToFormat(QImage::Format_ARGB32);
-    if (!nova.isNull()) {
-        result.nova = QImage(nova.size(), QImage::Format_ARGB32);
-        result.nova.fill(background);
-        QPainter painter(&result.nova);
-        painter.drawImage(0, 0, nova.convertToFormat(QImage::Format_ARGB32_Premultiplied));
-    }
-    if (result.nova.isNull() || result.minecraft.isNull() || result.nova.size() != result.minecraft.size())
-        return result;
-    result.difference = QImage(result.nova.size(), QImage::Format_ARGB32);
-    for (int y = 0; y < result.nova.height(); ++y)
-        for (int x = 0; x < result.nova.width(); ++x) {
-            const QColor a = result.nova.pixelColor(x, y), b = result.minecraft.pixelColor(x, y);
-            const int delta = qMax(qMax(qAbs(a.red() - b.red()), qAbs(a.green() - b.green())), qAbs(a.blue() - b.blue()));
-            result.maxDelta = qMax(result.maxDelta, delta);
-            ++result.total;
-            // Matching pixels fade to grey; differing ones turn red by how much they differ.
-            const int grey = qGray(b.rgb()) / 3 + 40;
-            if (delta > tolerance) {
-                ++result.differing;
-                result.difference.setPixelColor(x, y, QColor(qMin(255, 120 + delta), 24, 24));
-            } else {
-                result.difference.setPixelColor(x, y, QColor(grey, grey, grey));
-            }
-        }
-    return result;
+    // The same measurement as Live Sync & Compare (testing/closed_loop.h).
+    const auto drift = testing::computeDrift(nova, minecraft, background, tolerance);
+    return {drift.expected, drift.actual, drift.heatmap, drift.changed, drift.total, drift.maxDelta};
 }
 
 QStringList defaultParityItems() {
@@ -182,6 +159,7 @@ void IconParityDialog::compare() {
     if (!context.companion) {
         error = "Minecraft is not running from Nova's test environment.";
     } else if (context.companion->requestIcons(requested, &error, 0, false)) {
+        awaiting = true;
         compareButton->setEnabled(false);
         status->setText(QString("Minecraft is drawing %1 icons…").arg(requested.size()));
         return;
@@ -190,6 +168,8 @@ void IconParityDialog::compare() {
 }
 
 void IconParityDialog::finished(bool ok, const QJsonObject &result, const QString &error) {
+    if (!std::exchange(awaiting, false))
+        return;
     compareButton->setEnabled(true);
     if (!ok) {
         status->setText("Minecraft could not draw the icons: " + error);

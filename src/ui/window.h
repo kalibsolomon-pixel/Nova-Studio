@@ -32,7 +32,7 @@
 #include <QTabWidget>
 #include <QTreeView>
 namespace nova {
-namespace mcp { class Service; struct Snapshot; struct Request; }
+namespace mcp { class Service; struct Snapshot; struct Request; class ChangesetQueue; class ProjectChangesetStore; }
 namespace vanilla { struct BaselineEntry; }
 class Updater;
 // The result of saving one document into the pack. `code` is empty on success; `written` lists
@@ -62,6 +62,13 @@ class Window : public QMainWindow {
     void createMcpAccessDialog(int page);
     void showAgentSession();
     void endAgentSessionForProjectChange();
+    // ---- Agent Changes: changeset review queue for MCP and ACP edits (agent_changes.cpp) ----
+    mcp::ChangesetQueue *changesets = nullptr;
+    std::shared_ptr<mcp::ProjectChangesetStore> changesetStore;
+    QDockWidget *changesDock = nullptr;
+    void buildAgentChanges(QMenu *view);
+    void trackAgentChange(const mcp::Snapshot &snapshot, const mcp::Request &request,
+                          std::function<QJsonObject()> &commit);
     struct Comparison {
         QString path, beforeRevision, afterRevision, detail, owner;
         QUuid instance, frame;

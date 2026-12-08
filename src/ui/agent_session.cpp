@@ -4,6 +4,7 @@
 // default; editing needs a separate confirmation after a read-only session has connected. The grant
 // accepts only a bridge started by this agent, and ends with the session, a revoke or a project switch.
 #include "window.h"
+#include "changeset.h"
 #include "clients.h"
 #include "service.h"
 #include "agent_client.h"
@@ -801,10 +802,20 @@ void Window::showAgentSession() {
 
     dialog->permission = new PermissionCard(dialog);
     conversationSection->addWidget(dialog->permission);
-    dialog->permission->answer = [dialog](const QJsonValue &id, const QString &option) {
+    dialog->permission->answer = [this, dialog](const QJsonValue &id, const QString &option) {
         if (dialog->session)
             dialog->session->answerPermission(id, option);
+        if (changesets)
+            changesets->permissionSettled(id, option); // the Agent Changes queue shows the same request
     };
+    // Deciding a file-edit request in Agent Changes answers the agent too.
+    if (changesets)
+        connect(changesets, &mcp::ChangesetQueue::permissionDecided, dialog,
+                [dialog](const QJsonValue &id, const QString &option) {
+                    dialog->permission->withdraw(id);
+                    if (dialog->session)
+                        dialog->session->answerPermission(id, option);
+                });
 
     // Rebuilds the mode and setting pickers from what the agent last reported. A picker shows the
     // agent's current value; choosing another asks the agent, which confirms or refuses.
@@ -1088,11 +1099,15 @@ void Window::showAgentSession() {
             return session && session->ownsProcess(pid);
         });
         connect(session, &acp::Session::stateChanged, dialog, showSettings); // pickers follow Ready and Ended
-        connect(session, &acp::Session::stateChanged, dialog, [dialog, session, refresh, release, connected = false]() mutable {
+        connect(session, &acp::Session::stateChanged, dialog, [this, dialog, session, refresh, release, connected = false]() mutable {
             if (session->state() == acp::Session::State::Stopping)
                 dialog->permission->clear();
             if (session->state() == acp::Session::State::Ended) {
                 dialog->permission->forgetSession();
+                if (changesets) {
+                    changesets->withdrawPermissions();
+                    changesets->end();
+                }
                 dialog->conversation->finishTurn();
                 dialog->authRow->hide();
                 release();
@@ -1147,8 +1162,12 @@ void Window::showAgentSession() {
             dialog->conversation->showPlan(entries);
         });
         // Only how a turn ended unusually is worth a line; a normal reply speaks for itself.
-        connect(session, &acp::Session::turnEnded, dialog, [dialog](const QString &reason) {
+        connect(session, &acp::Session::turnEnded, dialog, [this, dialog](const QString &reason) {
             dialog->permission->clear();
+            if (changesets) {
+                changesets->withdrawPermissions();
+                changesets->end();
+            }
             dialog->conversation->finishTurn();
             static const QMap<QString, QString> told{
                 {"end_turn", ""}, {"cancelled", "You cancelled the agent's turn."},
@@ -1161,8 +1180,18 @@ void Window::showAgentSession() {
                 dialog->tell(told.value(reason, "The agent ended the turn: " + reason), "info");
         });
         connect(session, &acp::Session::problem, dialog, [dialog](const QString &message) { dialog->tell(message, "warning"); });
+        // File edits also become proposals in Agent Changes, first, so a request the card answers
+        // at once for this session is settled there too.
+        connect(session, &acp::Session::permissionRequested, dialog, [this](const QJsonValue &id, const QJsonObject &params) {
+            if (changesets)
+                changesets->addPermission(id, params, project);
+        });
         connect(session, &acp::Session::permissionRequested, dialog->permission, &PermissionCard::enqueue);
         connect(session, &acp::Session::permissionWithdrawn, dialog->permission, &PermissionCard::withdraw);
+        connect(session, &acp::Session::permissionWithdrawn, dialog, [this](const QJsonValue &id) {
+            if (changesets)
+                changesets->permissionWithdrawn(id);
+        });
         dialog->tell({});
         dialog->authMethod->clear();
         if (!session->start(program, dialog->workFolder, QJsonArray{acp::stdioServer("nova", bridge)},
@@ -1256,6 +1285,8 @@ void Window::showAgentSession() {
                                                                                                     {"text", mention}}})) {
             transcript->setCurrentWidget(dialog->conversation);
             dialog->conversation->add(AgentConversation::Speaker::You, asset.isEmpty() ? text : text + "\n\nOpen asset: " + asset);
+            if (changesets) // the turn's edits group into one changeset
+                changesets->begin("ACP", dialog->session->agentName());
             dialog->tell({});
             dialog->prompt->remember(text);
         }

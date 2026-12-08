@@ -38,6 +38,7 @@ struct Preferences {
     bool fabricOpenTestWorld = true;
     bool fabricAutoReload = true; // reload the running game's resources after each sync
     bool fabricLiveReload = false; // sync and reload after saving pack files
+    bool fabricClosedLoop = false; // after a live reload, compare the saved items with Minecraft's icons
     QString acpAgent = "opencode", acpProgram, acpArguments;
 };
 class Settings {

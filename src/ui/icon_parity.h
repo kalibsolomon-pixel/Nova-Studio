@@ -57,6 +57,7 @@ class IconParityDialog : public QDialog {
     QLabel *status;
     QTableWidget *results;
     QStringList requested;
+    bool awaiting = false; // only this dialog's own request is answered here (Live Sync & Compare also asks)
 };
 
 } // namespace nova

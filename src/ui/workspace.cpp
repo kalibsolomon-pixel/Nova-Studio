@@ -237,7 +237,7 @@ void Window::buildWorkspaceMenu(QMenu *view) {
     for (auto a : panelsMenu->actions())
         panelsMenu->removeAction(a);
     for (auto dock : {assetsDock, inspectorDock, modelsDock, colorsDock, layersDock, historyDock, previewDock,
-                      animationDock, problemsDock})
+                      animationDock, problemsDock, changesDock})
         panelsMenu->addAction(dock->toggleViewAction());
     panelsMenu->addSeparator();
     toolBox->toggleViewAction()->setText("Tool Strip");

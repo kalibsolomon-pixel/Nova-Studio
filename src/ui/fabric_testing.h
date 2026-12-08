@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 // "Test in Minecraft" (Phase 3-D.1): Nova's own Fabric development client.
+#include "closed_loop.h"
 #include "fabric_runtime.h"
 #include "gamelog.h"
 #include <QDateTime>
@@ -15,6 +16,7 @@ class QProgressBar;
 class QPushButton;
 class QWidget;
 namespace nova {
+class ClosedLoopPanel;
 struct Preferences;
 namespace mc {
 class Library;
@@ -45,6 +47,9 @@ class FabricTestDialog : public QDialog {
     bool reloadInGame(QString *error = nullptr);
     testing::FabricRuntime *runtime() const { return engine; }
     testing::GameLogMonitor *monitor() const { return log; }
+    // Live Sync & Compare: save -> sync -> reload -> capture -> drift (off by default).
+    testing::ClosedLoop *closedLoop() const { return compareLoop; }
+    ClosedLoopPanel *closedLoopPanel(bool create = false);
     const QList<testing::ResourceWarning> &resourceWarnings() const { return warnings; }
     void projectChanged();
     QString packFolder() const;
@@ -66,8 +71,10 @@ class FabricTestDialog : public QDialog {
     void refresh();
     void continueAfterPreparation(bool ok);
     void launchAfterSync();
-    bool syncPack(bool live);
+    bool syncPack(bool live, bool reload = true);
     bool canLiveSync() const;
+    bool canClosedLoop() const;
+    void closedLoopFinished(const testing::ClosedLoopReport &report);
     void cancelLiveSync();
     void resumeLiveSync();
     void syncSavedPack();
@@ -84,6 +91,9 @@ class FabricTestDialog : public QDialog {
     testing::FabricRuntime *engine = nullptr;
     testing::GameLogMonitor *log;
     QTimer *liveSyncTimer;
+    testing::ClosedLoop *compareLoop;
+    ClosedLoopPanel *loopPanel = nullptr;
+    QString lastSyncError;
     bool pendingLaunch = false, syncing = false, liveSyncPending = false;
     QDateTime lastSync;
     QString reloadNote; // Nova's own reload request, shown before the log's account
@@ -94,12 +104,12 @@ class FabricTestDialog : public QDialog {
         *guidance;
     QProgressBar *progress;
     QListWidget *findings;
-    QPushButton *testButton, *syncButton, *reloadButton, *compareButton, *stopButton, *folderButton, *logsButton, *advancedButton,
+    QPushButton *testButton, *syncButton, *reloadButton, *compareButton, *driftButton, *stopButton, *folderButton, *logsButton, *advancedButton,
         *repairButton, *javaButton, *locationButton;
     QWidget *advanced;
     QComboBox *versionBox;
     QLabel *javaValue, *locationValue;
-    QCheckBox *detailedLogs, *openWorld, *autoReload, *liveReload;
+    QCheckBox *detailedLogs, *openWorld, *autoReload, *liveReload, *closedLoopBox;
 };
 
 } // namespace nova

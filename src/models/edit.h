@@ -119,6 +119,7 @@ class ModelEdit {
                       QString *error, const std::function<bool()> &continuePreparation = {});
     QUuid instanceId() const { return instance; }
     quint64 changeSerial() const { return serial; }
+    int historyCursor() const { return cursor; }
     bool ownsHistoryHead(const QString &owner, bool redo) const {
         const int index = redo ? cursor : cursor - 1;
         return !owner.isEmpty() && index >= 0 && index < commands.size() &&

@@ -400,6 +400,16 @@ add_executable(nova-palette-harmonizer-tests palette_harmonizer_test.cpp)
 target_link_libraries(nova-palette-harmonizer-tests PRIVATE nova-application nova-core Qt6::Test)
 add_test(NAME palette-harmonizer COMMAND nova-palette-harmonizer-tests)
 
+# Live Sync & Compare: drift metrics and the save -> sync -> reload -> capture state machine.
+add_executable(nova-closed-loop-tests closed_loop_test.cpp)
+target_link_libraries(nova-closed-loop-tests PRIVATE nova-workspace Qt6::Test)
+add_test(NAME closed-loop COMMAND nova-closed-loop-tests)
+
+# Agent Changes: changeset grouping, per-asset accept and reject, atomic group undo, ACP permissions.
+add_executable(nova-changeset-tests changeset_test.cpp)
+target_link_libraries(nova-changeset-tests PRIVATE nova-workspace nova-mcp-service Qt6::Test)
+add_test(NAME agent-changeset COMMAND nova-changeset-tests)
+
 # The dialogs behind the pack tools: Problems panel fixes and undo, version migration, palette harmonizer.
 add_executable(nova-pack-tools-gui-tests pack_tools_gui_test.cpp)
 target_link_libraries(nova-pack-tools-gui-tests PRIVATE nova-workspace Qt6::Test)

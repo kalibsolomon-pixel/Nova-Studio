@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "fabric_testing.h"
+#include "assets.h"
+#include "closed_loop_panel.h"
+#include "models.h"
 #include "theme.h"
 #include "icon_parity.h"
 #include "packsync.h"
@@ -44,6 +47,26 @@ QLabel *value(const QString &name) {
 FabricTestDialog::FabricTestDialog(Context ctx, QWidget *parent)
     : QDialog(parent), context(std::move(ctx)), log(new GameLogMonitor(this)),
       liveSyncTimer(new QTimer(this)) {
+    ClosedLoop::Hooks hooks;
+    hooks.sync = [this](QString *error) {
+        const bool ok = syncPack(true, false);
+        if (!ok && error)
+            *error = lastSyncError;
+        return ok;
+    };
+    hooks.reload = [this](QString *error) { return reloadInGame(error); };
+    hooks.capture = [this](const QStringList &items, QString *error) {
+        return engine->companion()->requestIcons(items, error, 0, false);
+    };
+    hooks.render = [this](const QString &item, int scale) {
+        const auto library = context.modelLibrary ? context.modelLibrary() : nullptr;
+        if (!library)
+            return QImage();
+        return renderInventoryIcon(*library, "assets/" + item.section(':', 0, 0) + "/items/" +
+                                                 item.section(':', 1) + ".json", scale);
+    };
+    compareLoop = new ClosedLoop(std::move(hooks), this);
+    compareLoop->setMonitor(log);
     setObjectName("fabricTestDialog");
     setWindowTitle("Test in Minecraft");
     setMinimumWidth(560);
@@ -145,6 +168,11 @@ FabricTestDialog::FabricTestDialog(Context ctx, QWidget *parent)
     advancedForm->addRow(openWorld);
     advancedForm->addRow(autoReload);
     advancedForm->addRow(liveReload);
+    closedLoopBox = new QCheckBox("Live Sync && Compare: check saved items against Minecraft after each reload");
+    closedLoopBox->setObjectName("fabricClosedLoop");
+    closedLoopBox->setToolTip("After saving, sync the pack, reload the running game, wait until Minecraft reports "
+                              "the reload finished, then compare the saved items' icons with Nova's preview.");
+    advancedForm->addRow(closedLoopBox);
     advancedForm->addRow(detailedLogs);
     repairButton = new QPushButton("Repair runtime…");
     repairButton->setObjectName("fabricRepair");
@@ -166,6 +194,9 @@ FabricTestDialog::FabricTestDialog(Context ctx, QWidget *parent)
     compareButton = new QPushButton("Compare Icons…");
     compareButton->setObjectName("fabricCompareIcons");
     compareButton->setToolTip("Compare Nova's inventory icons with the ones Minecraft draws");
+    driftButton = new QPushButton("Drift Results…");
+    driftButton->setObjectName("fabricClosedLoopResults");
+    driftButton->setToolTip("Nova's preview, Minecraft's icon and the drift heatmap of the latest Live Sync & Compare");
     stopButton = new QPushButton("Stop Minecraft");
     stopButton->setObjectName("fabricStop");
     folderButton = new QPushButton("Open Game Folder");
@@ -177,6 +208,7 @@ FabricTestDialog::FabricTestDialog(Context ctx, QWidget *parent)
     buttons->addWidget(syncButton);
     buttons->addWidget(reloadButton);
     buttons->addWidget(compareButton);
+    buttons->addWidget(driftButton);
     buttons->addWidget(stopButton);
     buttons->addStretch();
     buttons->addWidget(folderButton);
@@ -190,6 +222,7 @@ FabricTestDialog::FabricTestDialog(Context ctx, QWidget *parent)
         openWorld->setChecked(p->fabricOpenTestWorld);
         autoReload->setChecked(p->fabricAutoReload);
         liveReload->setChecked(p->fabricLiveReload);
+        closedLoopBox->setChecked(p->fabricClosedLoop);
     } else {
         openWorld->setChecked(true);
         autoReload->setChecked(true);
@@ -258,6 +291,20 @@ FabricTestDialog::FabricTestDialog(Context ctx, QWidget *parent)
         if (!enabled)
             cancelLiveSync();
     });
+    connect(closedLoopBox, &QCheckBox::toggled, this, [this](bool enabled) {
+        if (auto p = context.preferences)
+            p->fabricClosedLoop = enabled;
+        if (!enabled)
+            compareLoop->cancel();
+        refresh();
+    });
+    connect(driftButton, &QPushButton::clicked, this, [this] {
+        auto panel = closedLoopPanel(true);
+        panel->show();
+        panel->raise();
+    });
+    connect(compareLoop, &ClosedLoop::finished, this, &FabricTestDialog::closedLoopFinished);
+    connect(compareLoop, &ClosedLoop::stageChanged, this, [this] { refresh(); });
     liveSyncTimer->setSingleShot(true);
     liveSyncTimer->setTimerType(Qt::PreciseTimer);
     connect(liveSyncTimer, &QTimer::timeout, this, &FabricTestDialog::syncSavedPack);
@@ -321,6 +368,7 @@ void FabricTestDialog::rebuildRuntime() {
         return;
     }
     cancelLiveSync();
+    compareLoop->cancel();
     auto options = context.runtime;
     if (auto p = context.preferences) {
         options.minecraftVersion = p->fabricMinecraftVersion;
@@ -340,10 +388,13 @@ void FabricTestDialog::rebuildRuntime() {
             &FabricTestDialog::companionReloadFinished);
     connect(engine->companion(), &CompanionLink::iconsFinished, this,
             &FabricTestDialog::resumeLiveSync);
+    connect(engine->companion(), &CompanionLink::reloadFinished, compareLoop, &ClosedLoop::reloadObserved);
+    connect(engine->companion(), &CompanionLink::iconsFinished, compareLoop, &ClosedLoop::iconsCaptured);
     connect(engine, &FabricRuntime::preparationFinished, this,
             &FabricTestDialog::continueAfterPreparation);
     connect(engine, &FabricRuntime::gameExited, this, [this](int code) {
         cancelLiveSync();
+        compareLoop->cancel();
         if (context.activity)
             context.activity(QString("Minecraft test client exited (code %1)").arg(code));
         updateMonitoring();
@@ -461,8 +512,13 @@ bool FabricTestDialog::canLiveSync() const {
     return liveReload->isChecked() && engine->running() && engine->companion()->available();
 }
 
+bool FabricTestDialog::canClosedLoop() const {
+    return closedLoopBox->isChecked() && engine->running() && engine->companion()->available();
+}
+
 void FabricTestDialog::packFilesChanged(const QStringList &paths) {
-    if (!canLiveSync())
+    const bool compare = canClosedLoop();
+    if (!compare && !canLiveSync())
         return;
     const auto root = context.projectRoot ? context.projectRoot() : QString();
     if (root.isEmpty())
@@ -472,6 +528,14 @@ void FabricTestDialog::packFilesChanged(const QStringList &paths) {
         QRegularExpression::CaseInsensitiveOption);
     for (const auto &path : paths)
         if (output.match(path).hasMatch() && QFileInfo(root + '/' + path).isFile()) {
+            if (compare) { // the closed loop syncs and reloads itself
+                QStringList saved;
+                for (const auto &other : paths)
+                    if (output.match(other).hasMatch())
+                        saved << other;
+                compareLoop->request(saved);
+                return;
+            }
             liveSyncPending = true;
             liveSyncTimer->start(1500);
             return;
@@ -498,12 +562,13 @@ void FabricTestDialog::syncSavedPack() {
     syncPack(true);
 }
 
-bool FabricTestDialog::syncPack(bool live) {
+bool FabricTestDialog::syncPack(bool live, bool reload) {
     if (syncing) {
         emit reloadReported("The test pack is already syncing");
         return false;
     }
     const auto syncFailed = [this, live](const QString &title, const QString &message) {
+        lastSyncError = message;
         if (live)
             emit reloadReported(title + " · " + message);
         else
@@ -553,6 +618,8 @@ bool FabricTestDialog::syncPack(bool live) {
     refresh();
     if (root != context.projectRoot())
         return false;
+    if (!reload)
+        return true; // the caller reloads (Live Sync & Compare)
     if (live && !canLiveSync())
         return true;
     if (engine->running()) {
@@ -609,6 +676,30 @@ void FabricTestDialog::companionReloadFinished(bool ok, qint64 durationMs, const
     refresh();
     emit reloadReported(message);
     resumeLiveSync();
+}
+
+ClosedLoopPanel *FabricTestDialog::closedLoopPanel(bool create) {
+    if (!loopPanel && create) {
+        loopPanel = new ClosedLoopPanel(compareLoop, this);
+        if (compareLoop->lastReport().run)
+            loopPanel->showReport(compareLoop->lastReport());
+    }
+    return loopPanel;
+}
+
+void FabricTestDialog::closedLoopFinished(const ClosedLoopReport &report) {
+    using O = ClosedLoopReport::Outcome;
+    if (report.outcome == O::Superseded || report.outcome == O::Canceled)
+        return;
+    const auto message = "Live Sync & Compare · " + outcomeText(report.outcome) + " · " + report.message;
+    if (context.activity)
+        context.activity(message);
+    emit reloadReported(message);
+    auto panel = closedLoopPanel(true);
+    if (context.interactive && !panel->isVisible()) {
+        panel->setAttribute(Qt::WA_ShowWithoutActivating); // never takes focus from the editor
+        panel->show();
+    }
 }
 
 bool FabricTestDialog::confirmShutdown() {
@@ -668,6 +759,7 @@ void FabricTestDialog::updateMonitoring() {
 
 void FabricTestDialog::projectChanged() {
     cancelLiveSync();
+    compareLoop->cancel();
     updateMonitoring();
     updateWarnings();
     refresh();
@@ -815,6 +907,7 @@ void FabricTestDialog::refresh() {
     const bool companion = running && engine->companion()->available();
     reloadButton->setVisible(running);
     compareButton->setVisible(running);
+    driftButton->setVisible(closedLoopBox->isChecked() && (running || compareLoop->lastReport().run));
     compareButton->setEnabled(companion && !syncing && !engine->companion()->busy());
     reloadButton->setEnabled(companion && !syncing && !engine->companion()->busy());
     reloadButton->setToolTip(companion ? "Reload resources in the running game, like F3+T (Ctrl+Alt+R)"

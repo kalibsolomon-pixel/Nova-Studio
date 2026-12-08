@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "window.h"
+#include "changeset.h"
 #include "workspace_layout.h"
 #include "service.h"
 #include "branding.h"
@@ -497,6 +498,8 @@ Window::Window(QString p, QString output, QElapsedTimer time)
             mcpService->projectChanged();
         endAgentSessionForProjectChange();
         project.clear();
+        if (changesets)
+            changesets->clear();
         if (fabricTest)
             fabricTest->projectChanged();
         clearComparisons();
@@ -659,6 +662,8 @@ Window::Window(QString p, QString output, QElapsedTimer time)
         if (mcpService)
             mcpService->projectChanged();
         endAgentSessionForProjectChange();
+        if (changesets)
+            changesets->clear();
         auto detected = Project::inspect(project);
         setWindowTitle("Nova Studio · " + detected.name +
                        (detected.kind == Project::Kind::ResourcePack ? " · Resource Pack"
@@ -1034,6 +1039,7 @@ Window::Window(QString p, QString output, QElapsedTimer time)
     addDockWidget(Qt::RightDockWidgetArea, modelsDock);
     tabifyDockWidget(inspectorDock, modelsDock); inspectorDock->raise();
     buildResourceTools(panelsMenu);
+    buildAgentChanges(panelsMenu);
     buildSupportMenu();
     setCorner(Qt::BottomLeftCorner, Qt::LeftDockWidgetArea);
     setCorner(Qt::BottomRightCorner, Qt::RightDockWidgetArea);
@@ -1080,7 +1086,7 @@ Window::Window(QString p, QString output, QElapsedTimer time)
             return;
         // Pack writes converge here, including animation pairs, model authoring,
         // pack metadata and saves from external editors.
-        if (preferences.fabricLiveReload && !launcherHandoffEnabled()) {
+        if ((preferences.fabricLiveReload || preferences.fabricClosedLoop) && !launcherHandoffEnabled()) {
             ensureFabricTest();
             fabricTest->packFilesChanged(paths);
         }
@@ -1413,6 +1419,8 @@ void Window::indexProject() {
     }
     session.setProject(project);
     clearComparisons();
+    if (changesetStore)
+        changesetStore->setRoot(project);
     if (auto related = findChild<QDialog *>("relatedAssetsDialog"))
         related->close();
     // Invalidate the previous project's model worker immediately. Waiting for the
@@ -1960,7 +1968,7 @@ void Window::keepOnScreen() {
         if (const auto target = Settings::visibleGeometry(geometry(), available); target != geometry())
             setGeometry(target);
     for (auto dock : {assetsDock, inspectorDock, previewDock, layersDock, colorsDock, historyDock, animationDock,
-                      modelsDock, problemsDock})
+                      modelsDock, problemsDock, changesDock})
         if (dock && dock->isFloating())
             if (const auto target = Settings::visibleGeometry(dock->geometry(), available); target != dock->geometry())
                 dock->setGeometry(target);
