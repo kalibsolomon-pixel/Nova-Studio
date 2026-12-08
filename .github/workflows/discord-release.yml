@@ -1,0 +1,140 @@
+name: Discord release notes
+
+# Posts every published release (full notes) to Discord via the DISCORD_RELEASE_WEBHOOK secret.
+# Releases published by workflows using GITHUB_TOKEN do not raise `release` events, so the
+# workflows that publish releases are also watched through `workflow_run`.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to (re)post'
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Post release notes to Discord
+        env:
+          DISCORD_WEBHOOK: ${{ secrets.DISCORD_RELEASE_WEBHOOK }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re, sys, time, urllib.error, urllib.parse, urllib.request
+          from datetime import datetime, timedelta, timezone
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          event_name = os.environ["GITHUB_EVENT_NAME"]
+          webhook = os.environ.get("DISCORD_WEBHOOK", "")
+          dry_run = os.environ.get("DRY_RUN") == "1"
+          with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as f:
+              event = json.load(f)
+          if not webhook and not dry_run:
+              sys.exit("DISCORD_RELEASE_WEBHOOK secret is not set")
+
+          def request(url, data=None, headers=None):
+              req = urllib.request.Request(url, data=data, headers={"User-Agent": "discord-release-notes", **(headers or {})})
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  body = resp.read()
+                  return json.loads(body) if body else None
+
+          def github(path):
+              return request("https://api.github.com" + path, headers={
+                  "Authorization": "Bearer " + os.environ["GH_TOKEN"],
+                  "Accept": "application/vnd.github+json",
+                  "X-GitHub-Api-Version": "2022-11-28",
+              })
+
+          def parse_time(value):
+              return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+          if event_name == "release":
+              releases = [event["release"]]
+          elif event_name == "workflow_dispatch":
+              tag = event["inputs"]["tag"].strip()
+              releases = [github(f"/repos/{repo}/releases/tags/{urllib.parse.quote(tag, safe='')}")]
+          elif event_name == "workflow_run":
+              # Releases a publishing workflow made with GITHUB_TOKEN are authored by github-actions[bot];
+              # releases published by people already arrive through the `release` event above.
+              run = event["workflow_run"]
+              start = parse_time(run["run_started_at"]) - timedelta(minutes=1)
+              end = parse_time(run["updated_at"]) + timedelta(minutes=2)
+              releases = [
+                  r for r in github(f"/repos/{repo}/releases?per_page=30")
+                  if not r["draft"] and r["published_at"]
+                  and r["author"]["login"] == "github-actions[bot]"
+                  and start <= parse_time(r["published_at"]) <= end
+              ]
+              releases.sort(key=lambda r: r["published_at"])
+          else:
+              sys.exit(f"Unsupported event {event_name}")
+
+          if not releases:
+              print("No newly published releases to announce.")
+
+          def chunks(text, limit=3900):
+              parts, current = [], ""
+              for line in text.split("\n"):
+                  while len(line) > limit:
+                      if current:
+                          parts.append(current)
+                          current = ""
+                      parts.append(line[:limit])
+                      line = line[limit:]
+                  candidate = f"{current}\n{line}" if current else line
+                  if len(candidate) > limit:
+                      parts.append(current)
+                      current = line
+                  else:
+                      current = candidate
+              if current.strip():
+                  parts.append(current)
+              return parts
+
+          def post(payload):
+              data = json.dumps(payload).encode("utf-8")
+              if dry_run:
+                  print(json.dumps(payload, indent=2, ensure_ascii=False))
+                  return
+              for attempt in range(5):
+                  try:
+                      request(webhook + "?wait=true", data, {"Content-Type": "application/json"})
+                      return
+                  except urllib.error.HTTPError as e:
+                      if e.code == 429 and attempt < 4:
+                          time.sleep(float(json.loads(e.read() or b"{}").get("retry_after", 2)) + 0.5)
+                          continue
+                      sys.exit(f"Discord rejected the message: HTTP {e.code} {e.read()[:500]!r}")
+
+          for release in releases:
+              body = re.sub(r"<!--.*?-->", "", release.get("body") or "", flags=re.S)
+              body = body.replace("\r\n", "\n").strip() or "_No release notes were provided._"
+              tag = release["tag_name"]
+              name = (release.get("name") or "").strip() or tag
+              title = name if tag in name else f"{name} ({tag})"
+              color = 0xF0B232 if release["prerelease"] else 0x2EA043
+              parts = chunks(body)
+              for index, part in enumerate(parts):
+                  embed = {"description": part, "color": color}
+                  if index == 0:
+                      embed.update({
+                          "author": {"name": repo, "url": f"https://github.com/{repo}"},
+                          "title": title[:256],
+                          "url": release["html_url"],
+                      })
+                  if index == len(parts) - 1:
+                      kind = "Pre-release" if release["prerelease"] else "Release"
+                      suffix = f" · part {index + 1}/{len(parts)}" if len(parts) > 1 else ""
+                      embed["footer"] = {"text": f"{kind} {tag}{suffix}"}
+                      embed["timestamp"] = release["published_at"]
+                  elif len(parts) > 1:
+                      embed["footer"] = {"text": f"part {index + 1}/{len(parts)}"}
+                  post({"embeds": [embed], "allowed_mentions": {"parse": []}})
+              print(f"Announced {tag} in {len(parts)} message(s).")
+          PY
