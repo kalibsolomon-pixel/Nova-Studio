@@ -1,82 +1,213 @@
-name: Discord release notes
+name: Discord update notes
 
-# Posts every published release (full notes) to Discord via the DISCORD_RELEASE_WEBHOOK secret.
+# Announces published releases and merged pull requests in Discord (DISCORD_RELEASE_WEBHOOK secret)
+# in plain language. The `What's new` section of release notes, PR descriptions and commit messages
+# (see AGENTS.md) is posted as written. When it is missing and the optional ANTHROPIC_API_KEY secret
+# is set, Claude summarizes the notes, PRs and commits instead.
 # Releases published by workflows using GITHUB_TOKEN do not raise `release` events, so the
 # workflows that publish releases are also watched through `workflow_run`.
 on:
   release:
     types: [published]
+  pull_request_target:
+    types: [closed]
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag to (re)post'
-        required: true
+        description: 'Release tag to (re)announce'
+        required: false
+      pr:
+        description: 'Merged pull request number to (re)announce'
+        required: false
+      post:
+        description: 'Post to Discord (off prints the message to the log only)'
+        type: boolean
+        default: true
 
 permissions:
   contents: read
+  pull-requests: read
 
 jobs:
   notify:
+    if: github.event_name != 'pull_request_target' || github.event.pull_request.merged == true
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
-      - name: Post release notes to Discord
+      - name: Announce in Discord
         env:
           DISCORD_WEBHOOK: ${{ secrets.DISCORD_RELEASE_WEBHOOK }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          python3 - <<'PY'
+          py=python3
+          if [ -n "$ANTHROPIC_API_KEY" ]; then
+            if python3 -m venv "$RUNNER_TEMP/notes-venv" && "$RUNNER_TEMP/notes-venv/bin/pip" install --quiet anthropic==2.18.0; then
+              py="$RUNNER_TEMP/notes-venv/bin/python"
+            else
+              echo '::warning::Could not install the Anthropic SDK; announcing without summaries.'
+            fi
+          fi
+          "$py" - <<'PY'
           import json, os, re, sys, time, urllib.error, urllib.parse, urllib.request
-          from datetime import datetime, timedelta, timezone
+          from datetime import datetime, timedelta
 
           repo = os.environ["GITHUB_REPOSITORY"]
           event_name = os.environ["GITHUB_EVENT_NAME"]
           webhook = os.environ.get("DISCORD_WEBHOOK", "")
-          dry_run = os.environ.get("DRY_RUN") == "1"
           with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as f:
               event = json.load(f)
+          inputs = event.get("inputs") or {}
+          dry_run = os.environ.get("DRY_RUN") == "1" or str(inputs.get("post", "true")).lower() == "false"
           if not webhook and not dry_run:
               sys.exit("DISCORD_RELEASE_WEBHOOK secret is not set")
 
-          def request(url, data=None, headers=None):
-              req = urllib.request.Request(url, data=data, headers={"User-Agent": "discord-release-notes", **(headers or {})})
-              with urllib.request.urlopen(req, timeout=30) as resp:
+          def request(url, data=None, headers=None, method=None):
+              req = urllib.request.Request(url, data=data, method=method,
+                                           headers={"User-Agent": "discord-update-notes", **(headers or {})})
+              with urllib.request.urlopen(req, timeout=60) as resp:
                   body = resp.read()
                   return json.loads(body) if body else None
 
+          GH_HEADERS = {
+              "Authorization": "Bearer " + os.environ["GH_TOKEN"],
+              "Accept": "application/vnd.github+json",
+              "X-GitHub-Api-Version": "2022-11-28",
+          }
+
           def github(path):
-              return request("https://api.github.com" + path, headers={
-                  "Authorization": "Bearer " + os.environ["GH_TOKEN"],
-                  "Accept": "application/vnd.github+json",
-                  "X-GitHub-Api-Version": "2022-11-28",
-              })
+              return request("https://api.github.com" + path, headers=GH_HEADERS)
 
           def parse_time(value):
               return datetime.fromisoformat(value.replace("Z", "+00:00"))
 
-          if event_name == "release":
-              releases = [event["release"]]
-          elif event_name == "workflow_dispatch":
-              tag = event["inputs"]["tag"].strip()
-              releases = [github(f"/repos/{repo}/releases/tags/{urllib.parse.quote(tag, safe='')}")]
-          elif event_name == "workflow_run":
-              # Releases a publishing workflow made with GITHUB_TOKEN are authored by github-actions[bot];
-              # releases published by people already arrive through the `release` event above.
-              run = event["workflow_run"]
-              start = parse_time(run["run_started_at"]) - timedelta(minutes=1)
-              end = parse_time(run["updated_at"]) + timedelta(minutes=2)
-              releases = [
-                  r for r in github(f"/repos/{repo}/releases?per_page=30")
-                  if not r["draft"] and r["published_at"]
-                  and r["author"]["login"] == "github-actions[bot]"
-                  and start <= parse_time(r["published_at"]) <= end
-              ]
-              releases.sort(key=lambda r: r["published_at"])
-          else:
-              sys.exit(f"Unsupported event {event_name}")
+          repo_info = github(f"/repos/{repo}")
+          product = repo.split("/")[1].replace("-", " ")
+          about = (repo_info.get("description") or "").strip()
+          default_branch = repo_info["default_branch"]
 
-          if not releases:
-              print("No newly published releases to announce.")
+          # ---- Text helpers -------------------------------------------------------------------
+
+          def strip_comments(text):
+              return re.sub(r"<!--.*?-->", "", text or "", flags=re.S).replace("\r\n", "\n")
+
+          def whats_new(text):
+              """The `## What's new` section (up to the next heading of its level or higher), or the
+              lines after a plain `What's new:` label (commit messages) up to the next blank line."""
+              lines = strip_comments(text).split("\n")
+              for i, line in enumerate(lines):
+                  heading = re.match(r"^(#{1,6})\s*what[’']?s\s+new\b", line.strip(), re.I)
+                  label = re.match(r"^\**what[’']?s\s+new:?\**:?\s*$", line.strip(), re.I)
+                  if not heading and not label:
+                      continue
+                  section = []
+                  for following in lines[i + 1:]:
+                      h = re.match(r"^(#{1,6})\s", following.strip())
+                      if heading and h and len(h.group(1)) <= len(heading.group(1)):
+                          break
+                      if label and (h or (not following.strip() and section)):
+                          break
+                      section.append(following)
+                  content = "\n".join(section).strip()
+                  return content or None
+              return None
+
+          def no_user_changes(section):
+              return bool(section) and re.match(r"^\W*no user[- ]facing changes", section, re.I) is not None
+
+          def clean_title(title):
+              title = re.sub(r"^\s*\w+(\([^)]*\))?!?:\s*", "", title or "").strip()
+              return title[:1].upper() + title[1:]
+
+          def plain_fallback(text, limit=1500):
+              """Best-effort readable excerpt when no summary could be written."""
+              kept, in_code = [], False
+              for line in strip_comments(text).split("\n"):
+                  if line.strip().startswith("```"):
+                      in_code = not in_code
+                      continue
+                  if in_code or line.strip().startswith("|") or re.search(r"\b[0-9a-f]{40,64}\b", line):
+                      continue
+                  if re.match(r"^\s*(source( commit)?|sha-?256)\b", line, re.I):
+                      continue
+                  kept.append(line)
+              text = re.sub(r"\n{3,}", "\n\n", "\n".join(kept)).strip()
+              if len(text) > limit:
+                  text = text[:limit].rsplit("\n", 1)[0].rstrip() + "\n…"
+              return text
+
+          # ---- Summaries via Claude (optional) ----------------------------------------------------
+
+          SYSTEM_PROMPT = (
+              f"You write update announcements for the Discord community of {product}"
+              + (f" ({about})" if about else "")
+              + ". Most readers are not programmers. Turn the developer notes you are given into a short, "
+              "plain-English summary of what changed for the people who use it.\n"
+              "Rules:\n"
+              "- Reply with 1 to 6 bullet points, each starting with '- ' and one short sentence long.\n"
+              "- Lead with the change people will notice most. Describe effects, not implementation.\n"
+              "- Never mention file, class or function names, commit hashes, PR or issue numbers, checksums, "
+              "build, CI or version-control details, or other developer jargon. Keep feature names as people "
+              "see them in the app.\n"
+              "- Fold internal-only work into a single bullet such as '- Behind-the-scenes fixes and cleanup.'\n"
+              "- Only state what the notes support. No headings, intro, outro, emoji or @mentions."
+          )
+
+          def summarize(heading, notes, with_headline=False):
+              system = SYSTEM_PROMPT
+              if with_headline:
+                  system += ("\nStart your reply with one line 'Headline: <plain-English title of at most 8 words>', "
+                             "then the bullet points.")
+              if not os.environ.get("ANTHROPIC_API_KEY"):
+                  return None
+              try:
+                  import anthropic
+              except ImportError:
+                  return None
+              client = anthropic.Anthropic(max_retries=4)
+              try:
+                  response = client.beta.messages.create(
+                      model="claude-opus-5-5",
+                      max_tokens=16000,
+                      betas=["server-side-fallback-2026-07-01"],
+                      fallbacks="default",
+                      output_config={"effort": "low"},
+                      system=system,
+                      messages=[{"role": "user", "content": f"{heading}\n\nDeveloper notes:\n{notes}"}],
+                  )
+              except anthropic.APIStatusError as e:
+                  print(f"::warning::Claude summary failed: HTTP {e.status_code} {e.message}")
+                  return None
+              except anthropic.APIConnectionError as e:
+                  print(f"::warning::Claude summary failed: {e}")
+                  return None
+              if response.stop_reason == "refusal":
+                  print("::warning::Claude declined to summarize these notes.")
+                  return None
+              text = "".join(block.text for block in response.content if block.type == "text").strip()
+              return text or None
+
+          def split_headline(text):
+              m = re.match(r"^\s*\**headline:?\**\s*(.+?)\s*\n", text + "\n", re.I)
+              if not m:
+                  return None, text
+              return m.group(1).strip("*_ ").strip(), text[m.end():].strip()
+
+          def budget_join(parts, limit=200000):
+              out, used = [], 0
+              for part in parts:
+                  part = part.strip()
+                  if not part:
+                      continue
+                  if used + len(part) > limit:
+                      part = part[:max(0, limit - used)]
+                      if not part:
+                          break
+                  out.append(part)
+                  used += len(part) + 2
+              return "\n\n".join(out)
+
+          # ---- Discord ----------------------------------------------------------------------------
 
           def chunks(text, limit=3900):
               parts, current = [], ""
@@ -98,10 +229,10 @@ jobs:
               return parts
 
           def post(payload):
-              data = json.dumps(payload).encode("utf-8")
               if dry_run:
                   print(json.dumps(payload, indent=2, ensure_ascii=False))
                   return
+              data = json.dumps(payload).encode("utf-8")
               for attempt in range(5):
                   try:
                       request(webhook + "?wait=true", data, {"Content-Type": "application/json"})
@@ -112,29 +243,132 @@ jobs:
                           continue
                       sys.exit(f"Discord rejected the message: HTTP {e.code} {e.read()[:500]!r}")
 
-          for release in releases:
-              body = re.sub(r"<!--.*?-->", "", release.get("body") or "", flags=re.S)
-              body = body.replace("\r\n", "\n").strip() or "_No release notes were provided._"
-              tag = release["tag_name"]
-              name = (release.get("name") or "").strip() or tag
-              title = name if tag in name else f"{name} ({tag})"
-              color = 0xF0B232 if release["prerelease"] else 0x2EA043
-              parts = chunks(body)
+          def announce(author, title, url, summary, link_text, footer, timestamp, color):
+              parts = chunks(f"{summary}\n\n[{link_text}]({url})".strip())
               for index, part in enumerate(parts):
                   embed = {"description": part, "color": color}
                   if index == 0:
-                      embed.update({
-                          "author": {"name": repo, "url": f"https://github.com/{repo}"},
-                          "title": title[:256],
-                          "url": release["html_url"],
-                      })
+                      embed.update({"author": {"name": author, "url": f"https://github.com/{repo}"},
+                                    "title": title[:256], "url": url})
                   if index == len(parts) - 1:
-                      kind = "Pre-release" if release["prerelease"] else "Release"
-                      suffix = f" · part {index + 1}/{len(parts)}" if len(parts) > 1 else ""
-                      embed["footer"] = {"text": f"{kind} {tag}{suffix}"}
-                      embed["timestamp"] = release["published_at"]
-                  elif len(parts) > 1:
-                      embed["footer"] = {"text": f"part {index + 1}/{len(parts)}"}
+                      embed["footer"] = {"text": footer}
+                      embed["timestamp"] = timestamp
                   post({"embeds": [embed], "allowed_mentions": {"parse": []}})
-              print(f"Announced {tag} in {len(parts)} message(s).")
+
+          # ---- Releases ---------------------------------------------------------------------------
+
+          def merged_prs_between(start, end):
+              prs = []
+              for page in (1, 2, 3):
+                  batch = github(f"/repos/{repo}/pulls?state=closed&sort=updated&direction=desc&per_page=100&page={page}")
+                  prs += [p for p in batch if p["merged_at"] and start < parse_time(p["merged_at"]) <= end]
+                  if len(batch) < 100 or parse_time(batch[-1]["updated_at"]) < start:
+                      break
+              return sorted(prs, key=lambda p: p["merged_at"])
+
+          def announce_release(release):
+              tag = release["tag_name"]
+              name = (release.get("name") or "").strip() or tag
+              title = name if product.lower() in name.lower() else f"{product} {name}"
+              published = parse_time(release["published_at"])
+              body = strip_comments(release.get("body"))
+
+              summary = whats_new(body)
+              if not summary:
+                  earlier = [r for r in github(f"/repos/{repo}/releases?per_page=100")
+                             if not r["draft"] and r["published_at"] and parse_time(r["published_at"]) < published]
+                  previous = max(earlier, key=lambda r: r["published_at"], default=None)
+                  prs, commits = [], []
+                  if previous:
+                      prs = merged_prs_between(parse_time(previous["published_at"]), published)
+                      try:
+                          compare = github(f"/repos/{repo}/compare/{urllib.parse.quote(previous['tag_name'], safe='')}"
+                                           f"...{urllib.parse.quote(tag, safe='')}")
+                          commits = [c["commit"]["message"] for c in compare["commits"] if len(c.get("parents", [])) < 2]
+                      except urllib.error.HTTPError as e:
+                          print(f"::warning::Could not compare {previous['tag_name']}...{tag}: HTTP {e.code}")
+                  # Plain-language sections written for the PRs and commits in this release.
+                  sections = []
+                  for text in [pr.get("body") for pr in prs] + commits:
+                      section = whats_new(text)
+                      if section and not no_user_changes(section) and section not in sections:
+                          sections.append(section)
+                  if sections:
+                      summary = summarize(f"Release: {title}", "\n\n".join(sections)) or "\n".join(sections)
+                  else:
+                      context = [f"Release notes:\n{body}" if body.strip() else ""]
+                      context += [f"Merged change: {pr['title']}\n{strip_comments(pr.get('body'))}" for pr in prs]
+                      if commits:
+                          context.append("Commits:\n" + "\n".join(f"- {c.split(chr(10))[0]}" for c in commits))
+                      notes = budget_join(context)
+                      summary = (summarize(f"Release: {title}", notes) if notes.strip() else None) \
+                          or plain_fallback(body)
+
+              kind = "Pre-release" if release["prerelease"] else "Release"
+              announce(f"{product} · new {kind.lower()}", title, release["html_url"], summary,
+                       "Download and full release notes", f"{kind} {tag}", release["published_at"],
+                       0xF0B232 if release["prerelease"] else 0x2EA043)
+              print(f"Announced release {tag}.")
+
+          # ---- Pull requests ----------------------------------------------------------------------
+
+          def announce_pr(pr):
+              if not pr.get("merged_at"):
+                  print(f"PR #{pr['number']} is not merged; nothing to announce.")
+                  return
+              if pr["base"]["ref"] != default_branch:
+                  print(f"PR #{pr['number']} merged into {pr['base']['ref']}, not {default_branch}; skipped.")
+                  return
+              if pr["head"]["ref"].startswith("release/") or re.match(r"^\s*release\b", pr["title"], re.I):
+                  print(f"PR #{pr['number']} prepares a release; the release itself is announced.")
+                  return
+              section = whats_new(pr.get("body"))
+              if no_user_changes(section):
+                  print(f"PR #{pr['number']} has no user-facing changes; skipped.")
+                  return
+              title, summary = clean_title(pr["title"]), section
+              if not summary:
+                  notes = budget_join([f"Title: {pr['title']}", strip_comments(pr.get("body"))])
+                  generated = summarize(f"Merged change to {product}", notes, with_headline=True)
+                  if generated:
+                      headline, summary = split_headline(generated)
+                      title = headline or title
+                  else:
+                      summary = ""  # The developer description is not written for this audience.
+              announce(f"{product} · update merged", title, pr["html_url"], summary,
+                       "See the change on GitHub", f"Merged pull request #{pr['number']}", pr["merged_at"],
+                       0x5865F2)
+              print(f"Announced pull request #{pr['number']}.")
+
+          # ---- Dispatch ---------------------------------------------------------------------------
+
+          if event_name == "release":
+              announce_release(event["release"])
+          elif event_name == "pull_request_target":
+              announce_pr(event["pull_request"])
+          elif event_name == "workflow_dispatch":
+              tag, number = (inputs.get("tag") or "").strip(), (inputs.get("pr") or "").strip().lstrip("#")
+              if not tag and not number:
+                  sys.exit("Give a release tag or a pull request number.")
+              if tag:
+                  announce_release(github(f"/repos/{repo}/releases/tags/{urllib.parse.quote(tag, safe='')}"))
+              if number:
+                  announce_pr(github(f"/repos/{repo}/pulls/{int(number)}"))
+          elif event_name == "workflow_run":
+              # Releases a publishing workflow made with GITHUB_TOKEN are authored by github-actions[bot];
+              # releases published by people already arrive through the `release` event above.
+              run = event["workflow_run"]
+              start = parse_time(run["run_started_at"]) - timedelta(minutes=1)
+              end = parse_time(run["updated_at"]) + timedelta(minutes=2)
+              releases = sorted((r for r in github(f"/repos/{repo}/releases?per_page=30")
+                                 if not r["draft"] and r["published_at"]
+                                 and r["author"]["login"] == "github-actions[bot]"
+                                 and start <= parse_time(r["published_at"]) <= end),
+                                key=lambda r: r["published_at"])
+              if not releases:
+                  print("No newly published releases to announce.")
+              for release in releases:
+                  announce_release(release)
+          else:
+              sys.exit(f"Unsupported event {event_name}")
           PY
