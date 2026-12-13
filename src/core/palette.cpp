@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "palette.h"
 #include "imageops.h"
-#include "revision.h"
+#include <QCryptographicHash>
 #include <QFile>
 #include <QDir>
 #include <QFileInfo>
@@ -15,6 +15,9 @@
 namespace nova {
 namespace {
 constexpr qint64 FileLimit = 1024 * 1024;
+Revision paletteRevision(const QByteArray &bytes) {
+    return {true, true, bytes.size(), 0, QCryptographicHash::hash(bytes, QCryptographicHash::Sha256)};
+}
 bool fail(QString *error, const QString &text) {
     if (error)
         *error = text;
@@ -223,16 +226,19 @@ const std::vector<Palette> &builtInPalettes() {
     return list;
 }
 bool PaletteStore::load(QString *error) {
-    palettes.clear();
-    QFile f(file);
-    if (file.isEmpty() || !f.exists())
+    if (file.isEmpty() || !QFileInfo::exists(file)) {
+        loadedRevision = {};
+        palettes.clear();
         return true;
-    if (f.size() > 4 * FileLimit || !f.open(QIODevice::ReadOnly))
-        return fail(error, "Palette library is unreadable");
+    }
+    const auto bytes = readFileBytes(file, 4 * FileLimit, error);
+    if (bytes.isEmpty())
+        return fail(error, "Palette library is empty, unreadable or too large.");
     QJsonParseError parse;
-    const auto doc = QJsonDocument::fromJson(f.readAll(), &parse);
-    if (parse.error != QJsonParseError::NoError || doc["schema"].toInt() != 1)
+    const auto doc = QJsonDocument::fromJson(bytes, &parse);
+    if (parse.error != QJsonParseError::NoError || doc["schema"].toInt() != 1 || !doc["palettes"].isArray())
         return fail(error, "Palette library has an unsupported schema; it was left untouched");
+    std::vector<Palette> loaded;
     for (const auto &value : doc["palettes"].toArray()) {
         Palette p;
         const auto object = value.toObject();
@@ -240,26 +246,38 @@ bool PaletteStore::load(QString *error) {
         for (const auto &c : object["colors"].toArray()) {
             bool ok = false;
             const auto rgb = ops::parseColor(c.toString(), &ok);
-            if (ok && int(p.colors.size()) < Palette::MaxColors)
-                p.colors.push_back(rgb);
+            if (!ok || int(p.colors.size()) >= Palette::MaxColors)
+                return fail(error, "Invalid colour or too many colours in the palette library.");
+            p.colors.push_back(rgb);
         }
-        if (!p.name.isEmpty())
-            palettes.push_back(std::move(p));
+        if (p.name.isEmpty() || !object["colors"].isArray())
+            return fail(error, "A palette is missing its name or colours.");
+        loaded.push_back(std::move(p));
     }
+    palettes = std::move(loaded);
+    loadedRevision = paletteRevision(bytes);
     return true;
 }
-bool PaletteStore::save(QString *error) const {
+bool PaletteStore::save(QString *error) {
     if (file.isEmpty() || !QDir().mkpath(QFileInfo(file).absolutePath()))
         return fail(error, "Palette library directory could not be created");
     QJsonArray list;
     for (const auto &p : palettes) {
+        if (p.name.isEmpty() || p.colors.size() > Palette::MaxColors)
+            return fail(error, "A palette needs a name and can contain up to 1,024 colours.");
         QJsonArray colors;
         for (auto c : p.colors)
             colors.append(ops::colorName(c));
         list.append(QJsonObject{{"name", p.name}, {"colors", colors}});
     }
     const auto bytes = QJsonDocument(QJsonObject{{"schema", 1}, {"palettes", list}}).toJson();
-    return atomicWrite(file, bytes, Revision::read(file), error);
+    if (bytes.size() > 4 * FileLimit)
+        return fail(error, "The palette library exceeds the 4 MiB limit.");
+    // Check against the bytes we decoded, including when another window saves first.
+    if (!atomicWrite(file, bytes, loadedRevision, error))
+        return false;
+    loadedRevision = paletteRevision(bytes);
+    return true;
 }
 std::vector<Palette> PaletteStore::all() const {
     auto out = builtInPalettes();
@@ -273,15 +291,15 @@ Palette *PaletteStore::find(const QString &name) {
     return nullptr;
 }
 QString PaletteStore::uniqueName(const QString &base) const {
-    auto taken = [&](const QString &n) {
-        for (const auto &p : all())
-            if (p.name == n)
-                return true;
-        return false;
-    };
-    QString name = base.trimmed().isEmpty() ? QString("Palette") : base.trimmed().left(120);
-    for (int i = 2; taken(name); ++i)
-        name = QString("%1 %2").arg(base.trimmed().left(120)).arg(i);
+    QSet<QString> names;
+    for (const auto &palette : builtInPalettes())
+        names.insert(palette.name);
+    for (const auto &palette : palettes)
+        names.insert(palette.name);
+    const auto stem = base.trimmed().isEmpty() ? QString("Palette") : base.trimmed().left(120);
+    auto name = stem;
+    for (int i = 2; names.contains(name); ++i)
+        name = stem + ' ' + QString::number(i);
     return name;
 }
 } // namespace nova

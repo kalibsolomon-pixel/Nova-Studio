@@ -12,6 +12,7 @@ class QCheckBox;
 class QLabel;
 namespace nova {
 struct Metrics;
+QString animationDurationText(qint64 ticks);
 class TimelineModel : public QAbstractListModel {
     Q_OBJECT
     std::shared_ptr<Document> document;
@@ -36,6 +37,7 @@ class TimelineModel : public QAbstractListModel {
     qint64 thumbnailBytes() const { return thumbnails.totalCost(); }
     void setThumbnailBudget(int bytes) { thumbnails.setMaxCost(qBound(0, bytes, 64 * 1024 * 1024)); }
     QUuid frameAt(int row) const;
+    int entryTicks(int row) const { return entries.at(size_t(row)).ticks; }
   signals:
     void moveRequested(int from, int to);
 };
@@ -49,11 +51,12 @@ class TimelinePanel : public QWidget {
     QComboBox *sources;
     QSpinBox *duration, *defaultTime;
     QCheckBox *interpolate;
-    QLabel *timing;
+    QLabel *timing, *sequenceTime;
     bool syncing = false;
     std::optional<SourceFrame> clipboard;
     void apply(AnimationState state, const QString &label);
     void selected(const QModelIndex &index);
+    void updateTiming();
     void contextMenu(QPoint point);
   protected:
     void hideEvent(QHideEvent *event) override;

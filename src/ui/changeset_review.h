@@ -6,6 +6,7 @@
 #include <QWidget>
 
 class QLabel;
+class QCheckBox;
 class QListWidget;
 class QPushButton;
 namespace nova {
@@ -18,6 +19,7 @@ class ChangesetReviewPanel : public QWidget {
   public:
     explicit ChangesetReviewPanel(mcp::ChangesetQueue *queue, QWidget *parent = nullptr);
     void refresh();
+    void selectAsset(const QString &path);
 
   signals:
     void openAsset(const QString &path);
@@ -25,11 +27,14 @@ class ChangesetReviewPanel : public QWidget {
 
   private:
     void showEntry();
+    void decide(bool keep);
     int selected() const;
     void report(bool ok, const QString &done, const QString &error);
     mcp::ChangesetQueue *queue;
     QLabel *summary, *detail, *before, *after, *modelBefore, *modelAfter;
     QListWidget *entries;
+    QCheckBox *pendingOnly;
+    QPushButton *openButton;
     QPushButton *acceptButton, *rejectButton, *acceptAll, *rejectAll, *applyButton, *undoButton, *redoButton;
 };
 

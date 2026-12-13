@@ -1,4 +1,4 @@
-# Nova Studio 0.2.0 — release notes
+# Nova Studio 0.3.0 — release notes
 
 Nova Studio is a Windows editor for Minecraft Java Edition resource packs. Keep backups of packs
 you care about. See [known limitations](KNOWN_LIMITATIONS.md) for the supported scope and test coverage.
@@ -6,6 +6,38 @@ you care about. See [known limitations](KNOWN_LIMITATIONS.md) for the supported 
 **NOT AN OFFICIAL MINECRAFT PRODUCT. NOT APPROVED BY OR ASSOCIATED WITH MOJANG OR MICROSOFT.**
 Nova Studio is developed and published by the Nova Studio contributors. Minecraft is a trademark
 of Mojang AB and Microsoft Corporation. Nova Studio contains no Minecraft game assets.
+
+## What's new in 0.3.0
+
+Agent Session (ACP) & AI artwork workflows
+- **Direct pixel art generation & variants:** generate new textures or variants directly in Agent
+  Session with inline chat previews, side-by-side overlay before/after comparisons, size presets,
+  reference image attachments, palette matching without sharing pixel layouts, and one-click
+  **Revise request** recovery when an agent returns unusable artwork.
+- **Guided welcome & Assets shortcuts:** **Retexture**, **Find related assets**, and drawing
+  shortcuts appear directly on the Agent Session welcome screen (adapting to the active tab) and
+  in the Assets folder context menu, with editable task forms and explicit target selection.
+- **Seamless session handoff:** **Return to editor** lets you inspect textures without ending the
+  conversation, reviewed chat drawings can open directly in **Create Minecraft Asset** to build a
+  linked block or item set, and read-only previews can be carried into editing with explicit
+  consent.
+
+MCP & texture authoring
+- **One-call PNG creation & editing:** MCP agents can create complete PNG textures or apply
+  layer- and selection-scoped PNG edits in a single tool call, look up multiple textures and
+  open-document revisions in `nova.project.info`, and receive labelled contact-sheet previews from
+  bulk recolouring.
+- **Improved review & access controls:** **MCP Integration** now opens **Agent Changes** directly,
+  hides empty operation lists, jumps to failed edits or unsaved drafts, and offers Open/Recent/New
+  pack actions when no project is open.
+
+Resources, editor & animations
+- **Guided Minecraft asset creation:** **Create Minecraft Asset** adds visual texture and model
+  browsing (`Browse` / `Alt+Down`), checkerboard transparency previews, and linked
+  texture/model/blockstate/item set creation.
+- **Faster large-pack workflows & UI polish:** smoother texture selection with Open tabs / This
+  folder / Selected only filters, improved search, tab management, keyboard shortcuts, layer
+  controls, JSON editing, and multi-frame animation timing and export previews.
 
 ## What's new in 0.2.0
 

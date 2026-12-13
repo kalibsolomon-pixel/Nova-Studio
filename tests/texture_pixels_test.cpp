@@ -10,8 +10,12 @@
 #include "texture_edit.h"
 #include <QAction>
 #include <QApplication>
+#include <QBuffer>
 #include <QDialog>
+#include <QLabel>
 #include <QLineEdit>
+#include <QListWidget>
+#include <QToolButton>
 #include <QPushButton>
 #include <QSysInfo>
 #include <QThread>
@@ -221,6 +225,13 @@ QImage synthetic(int width, int height, int colors, quint32 seed) {
                 image.setPixel(k, j, palette[random() % palette.size()]);
     return image;
 }
+QString encodedPng(const QImage &image) {
+    QBuffer buffer;
+    buffer.open(QIODevice::WriteOnly);
+    image.save(&buffer, "PNG");
+    return QString::fromLatin1(buffer.data().toBase64());
+}
+
 // put_pixels arguments for rows [top, top + count) of an image (at most 62 colours).
 QJsonObject putPixelsArguments(const QImage &image, int top, int count) {
     QList<QRgb> palette;
@@ -561,6 +572,9 @@ class TexturePixelsTest : public QObject {
         QCOMPARE(at(out, 2, 0), qRgba(128, 128, 128, 255)); // (255 * 128 + 0 * 127 + 127) / 255
         QCOMPARE(out, nova::ops::applyMask(source, run("put_pixels", args, source), &mask));
         QCOMPARE(differences(run("put_pixels", args, source, nova::ops::emptyMask(source.size())), source), 0);
+        const QJsonObject png{{"x", 0}, {"y", 0}, {"width", 3}, {"height", 1},
+                              {"pngBase64", encodedPng(canvas(3, 1, qRgb(255, 255, 255)))}};
+        QCOMPARE(run("put_pixels", png, source, mask), out);
         out = run("erase", {{"region", QJsonObject{{"x", 0}, {"y", 0}, {"width", 3}, {"height", 1}}}}, source, mask);
         QCOMPARE(at(out, 0, 0), qRgba(0, 0, 0, 0));
         QCOMPARE(at(out, 1, 0), qRgba(0, 0, 0, 255));
@@ -696,10 +710,10 @@ class TexturePixelsTest : public QObject {
         QVERIFY(cursor < doc->historyCursor());
     }
 
-    // Phase 1 tool definitions stay compatible outside the intentional validation and preview changes.
+    // Compare the original contracts after checking each additive change separately.
     void schemas() {
         const auto definitions = toolDefinitions();
-        QCOMPARE(definitions.size(), 49);
+        QCOMPARE(definitions.size(), 50);
         const auto phase1 = parse(bytes(QString::fromUtf8(NOVA_PHASE1_TOOLS)));
         QCOMPARE(phase1.size(), 32);
         const QSet<QString> previewEdits{"nova.texture.edit", "nova.layer.edit", "nova.animation.edit",
@@ -719,6 +733,11 @@ class TexturePixelsTest : public QObject {
             now["annotations"] = annotations;
             auto output = now.value("outputSchema").toObject();
             auto results = output.value("properties").toObject();
+            if (it.key() == "nova.project.info") {
+                for (const auto key : {"textures", "targets"})
+                    QCOMPARE(results.take(key).toObject()["type"].toString(), "array");
+                now["description"] = then["description"];
+            }
             if (results.contains("revision") && results.contains("transactionId")) {
                 QCOMPARE(results.take("selection").toObject()["type"].toString(), "object");
                 if (it.key() == "nova.edit.undo" || it.key() == "nova.edit.redo")
@@ -740,6 +759,13 @@ class TexturePixelsTest : public QObject {
             auto fields = input["properties"].toObject();
             QVERIFY(!fields.take("verbosity").isUndefined());
             fields.remove("include");
+            if (it.key() == "nova.project.info") {
+                const auto names = fields.take("textures").toObject();
+                QCOMPARE(names["type"].toString(), "array");
+                QCOMPARE(names["items"]["type"].toString(), "string");
+                QCOMPARE(names["minItems"].toInt(), 1);
+                QCOMPARE(names["maxItems"].toInt(), 64);
+            }
             if (it.key() == "nova.edit.undo" || it.key() == "nova.edit.redo")
                 QCOMPARE(fields.take("steps").toObject()["maximum"].toInt(), 32);
             if (it.key() == "nova.vanilla.texture") // The legacy include controls image data.
@@ -999,6 +1025,31 @@ class TexturePixelsTest : public QObject {
         Agent agent;
         attach(window, agent, plain);
         const auto original = doc->image.copy();
+        auto stamp = canvas(2, 1, qRgba(215, 17, 52, 139));
+        stamp.setPixelColor(1, 0, Qt::transparent);
+        QJsonObject put{{"x", 2}, {"y", 3}, {"width", 2}, {"height", 1},
+                        {"pngBase64", encodedPng(stamp)}, {"returnPreview", true}};
+        auto badSize = put;
+        badSize["width"] = 1;
+        QCOMPARE(pointer(agent.edit("nova.texture.put_pixels", badSize)), "/pngBase64");
+        auto mixed = put;
+        mixed["rows"] = QJsonArray{"00"};
+        QCOMPARE(pointer(agent.edit("nova.texture.put_pixels", mixed)), "/pngBase64");
+        QCOMPARE(doc->image, original);
+        for (const auto mode : {QString("replace"), QString("over")}) {
+            put["mode"] = mode;
+            const auto reply = agent.edit("nova.texture.put_pixels", put);
+            const auto result = payload(reply);
+            QVERIFY2(result["changed"].toBool(), qPrintable(QString::fromUtf8(QJsonDocument(result).toJson())));
+            QCOMPARE(reply["result"].toObject()["content"].toArray().size(), 2);
+            QCOMPARE(result["pixelsChanged"].toInt(), mode == "replace" ? 2 : 1);
+            QCOMPARE(at(doc->image, 2, 3), mode == "replace" ? at(stamp, 0, 0) :
+                     nova::ops::blend(at(original, 2, 3), at(stamp, 0, 0), 255));
+            QCOMPARE(at(doc->image, 3, 3), mode == "replace" ? QRgb(0) : at(original, 3, 3));
+            QVERIFY(!payload(agent.edit("nova.edit.undo", {})).contains("error"));
+            QCOMPARE(doc->image, original);
+            QCOMPARE(fingerprint(root), disk);
+        }
         const QJsonObject icon{{"x", 2}, {"y", 3}, {"width", 4}, {"height", 2}, {"palette", QJsonArray{"#ff0000", "#0000ff80"}},
                                {"rows", QJsonArray{"0..1", "1001"}}};
         auto response = agent.edit("nova.texture.put_pixels", icon);
@@ -1388,7 +1439,7 @@ class TexturePixelsTest : public QObject {
         QVERIFY2(client.exitCode() == 0, client.readAllStandardError().constData());
         const auto summary = QJsonDocument::fromJson(output.trimmed().split('\n').last()).object();
         QCOMPARE(summary["saved"].toString(), plain);
-        QCOMPARE(summary["tools"].toInt(), 49);
+        QCOMPARE(summary["tools"].toInt(), 50);
         QCOMPARE(summary["opened"].toString(), second);
         QCOMPARE(window.documents().all().size(), size_t(12));
         QCOMPARE(nova::EditorTestAccess::active(window), doc);
@@ -1397,6 +1448,168 @@ class TexturePixelsTest : public QObject {
         QVERIFY(!nova::EditorTestAccess::dirty(window, doc));
     }
 
+    void namedTexturesInProjectInfo() {
+        QElapsedTimer timer;
+        timer.start();
+        nova::Window window(root, {}, timer);
+        window.show();
+        QTRY_VERIFY(nova::EditorTestAccess::indexReady(window));
+        nova::EditorTestAccess::open(window, root + '/' + plain);
+        const auto original = fingerprint(root);
+        const auto documents = window.documents().all();
+        Agent agent;
+        attach(window, agent, plain);
+        const auto lookup = [&](const QJsonArray &names) {
+            agent.client.write(call(++agent.id, "nova.project.info", {{"textures", names}}));
+            return receive(agent.client);
+        };
+        QVERIFY(!projectInfo(agent.client).contains("textures"));
+        QCOMPARE(pointer(lookup({"nova:item/plain", plain})), "/textures/1");
+        QCOMPARE(code(lookup({"nova:../private"})), "invalid_arguments");
+        QCOMPARE(code(lookup({"assets/nova/models/item/plain.png"})), "invalid_arguments");
+        const auto missing = payload(lookup({plain, "nova:item/unknown"}));
+        QVERIFY(!missing.contains("targets"));
+        QCOMPARE(missing["textures"].toArray().at(1)["status"].toString(), "unavailable");
+        const auto reply = lookup({"nova:item/plain", second});
+        const auto info = payload(reply);
+        const auto rows = info["textures"].toArray();
+        QCOMPARE(rows.size(), 2);
+        QCOMPARE(rows[0]["path"].toString(), plain);
+        QCOMPARE(rows[0]["assetId"].toString(), agent.asset);
+        QCOMPARE(rows[0]["revision"].toString(), agent.revision);
+        QCOMPARE(rows[0]["texture"]["activeLayer"].toString(), agent.layer);
+        QCOMPARE(rows[0]["texture"]["width"].toInt(), 16);
+        QCOMPARE(rows[1]["path"].toString(), second);
+        QVERIFY(!rows[1]["documentOpen"].toBool());
+        const auto targets = info["targets"].toArray();
+        QCOMPARE(targets.size(), 2);
+        QCOMPARE(targets[0]["expectedRevision"].toString(), agent.revision);
+        QCOMPARE(targets[1]["expectedRevision"].toString(), "current");
+        const auto summary = parse(reply["result"]["content"].toArray().first()["text"].toString().toUtf8());
+        QCOMPARE(summary["targets"].toArray(), targets);
+        QVERIFY(window.documents().all() == documents);
+        const auto result = agent.send("nova.texture.adjust_bulk", {{"targets", targets},
+            {"operations", QJsonArray{QJsonObject{{"command", "invert"}}}}, {"returnPreview", true}});
+        QVERIFY2(code(result).isEmpty(), QJsonDocument(result).toJson().constData());
+        QCOMPARE(result["result"]["content"].toArray().size(), 2);
+        QCOMPARE(window.documents().all().size(), documents.size() + 1);
+        for (const auto &doc : window.documents().all())
+            QCOMPARE(doc->image.pixelColor(0, 0), QColor(127, 127, 127));
+        QCOMPARE(fingerprint(root), original);
+        agent.client.closeWriteChannel();
+        QTRY_COMPARE(agent.client.state(), QProcess::NotRunning);
+    }
+    void createCompletePng() {
+        QElapsedTimer timer;
+        timer.start();
+        nova::Window window(root, {}, timer);
+        window.show();
+        QTRY_VERIFY(nova::EditorTestAccess::indexReady(window));
+        nova::EditorTestAccess::open(window, root + '/' + plain);
+        const QString tool = "nova.texture.create_png";
+        const QString folder = root + "/assets/nova/textures/item/";
+        const QJsonObject drawing{{"namespace", "nova"}, {"path", "item/gem"},
+            {"palette", QJsonArray{"#46A4E0", "#FF773380"}}, {"rows", QJsonArray{".0.", "010"}},
+            {"returnPreview", true}};
+        const auto original = fingerprint(root);
+        const auto initial = window.documents().all().size();
+        {
+            Agent reader;
+            attach(window, reader, plain, false);
+            reader.client.write(call(++reader.id, "nova.project.info", {{"textures", QJsonArray{"nova:item/plain"}}}));
+            QCOMPARE(payload(receive(reader.client))["targets"].toArray().first()["assetId"].toString(), reader.asset);
+            QCOMPARE(code(reader.send(tool, drawing)), "permission_denied");
+            reader.client.closeWriteChannel();
+            QTRY_COMPARE(reader.client.state(), QProcess::NotRunning);
+        }
+        QTRY_COMPARE(window.findChild<Service *>()->status(), "Waiting for client");
+        window.findChild<QDialog *>("mcpAccessDialog")->findChild<QPushButton *>("mcpRevoke")->click();
+        Agent agent;
+        attach(window, agent, plain);
+        auto access = window.findChild<QDialog *>("mcpAccessDialog");
+        auto toggle = access->findChild<QToolButton *>("mcpReviewToggle");
+        auto stages = access->findChild<QListWidget *>("mcpReviewStages");
+        auto compare = access->findChild<QPushButton *>("mcpReviewCompare");
+        QVERIFY(toggle && stages && compare);
+        toggle->setChecked(true);
+        agent.client.write(call(++agent.id, "nova.edit.capabilities", {{"generation", agent.scope["generation"]}}));
+        QVERIFY(payload(receive(agent.client))["tools"].toArray().contains(tool));
+        auto attempt = [&](const QString &key, QJsonValue value) {
+            auto invalid = drawing;
+            invalid[key] = value;
+            invalid["save"] = true;
+            return agent.send(tool, invalid);
+        };
+        QCOMPARE(code(attempt("path", "../escape")), "invalid_asset_path");
+        QCOMPARE(code(attempt("path", "item/plain")), "asset_conflict");
+        QCOMPARE(code(attempt("path", "other/missing")), "missing_directory");
+        QCOMPARE(code(attempt("pngBase64", "AA==")), "invalid_arguments");
+        QCOMPARE(pointer(attempt("rows", QJsonArray{"000", "0"})), "/rows/1");
+        QCOMPARE(pointer(attempt("rows", QJsonArray{"000", "012"})), "/rows/1");
+        QCOMPARE(code(attempt("indexRevision", QString(64, '0'))), "stale_index");
+        QJsonObject png{{"namespace", "nova"}, {"path", "item/created"}, {"save", true}, {"pngBase64", "bad!"}};
+        QCOMPARE(pointer(agent.send(tool, png)), "/pngBase64");
+        png["pngBase64"] = encodedPng(canvas(257, 1, qRgb(1, 2, 3)));
+        QCOMPARE(pointer(agent.send(tool, png)), "/pngBase64");
+        const auto bytes = QByteArray::fromBase64(encodedPng(canvas(2, 2, qRgb(1, 2, 3))).toLatin1());
+        auto animated = bytes;
+        animated.insert(33, QByteArray::fromHex("000000086163544c0000000100000000b42de9a0"));
+        QImage image;
+        QVERIFY(nova::texture::decodePng(QString::fromLatin1(animated.toBase64()), image).message.contains("static PNG"));
+        for (const auto &malformed : {bytes.chopped(12), bytes + bytes}) {
+            png["pngBase64"] = QString::fromLatin1(malformed.toBase64());
+            QCOMPARE(pointer(agent.send(tool, png)), "/pngBase64");
+        }
+        QCOMPARE(code(attempt("path", "item/.nova")), "invalid_asset_path");
+        QCOMPARE(window.documents().all().size(), initial);
+        QCOMPARE(fingerprint(root), original);
+        const auto reply = agent.send(tool, drawing);
+        const auto result = payload(reply);
+        QVERIFY2(result["status"] == "draft", QJsonDocument(reply).toJson().constData());
+        QCOMPARE(reply["result"]["content"].toArray().size(), 2);
+        QCOMPARE(result["path"].toString(), "assets/nova/textures/item/gem.png");
+        QVERIFY(!result["documentId"].toString().isEmpty());
+        QVERIFY(!result["revision"].toString().isEmpty());
+        QCOMPARE(result["dirty"].toBool(), true);
+        QCOMPARE(stages->count(), 1);
+        QCOMPARE(stages->item(0)->text(), "Draft created · assets/nova/textures/item/gem.png");
+        QVERIFY(!compare->isEnabled());
+        const auto art = nova::EditorTestAccess::active(window);
+        QCOMPARE(art->image.size(), QSize(3, 2));
+        QCOMPARE(art->image.pixelColor(0, 0), QColor(Qt::transparent));
+        QCOMPARE(art->image.pixelColor(1, 0), QColor("#46a4e0"));
+        QCOMPARE(art->image.pixelColor(1, 1), QColor(255, 119, 51, 128));
+        QVERIFY(!QFileInfo::exists(folder + "gem.png"));
+        QCOMPARE(code(agent.send(tool, drawing)), "asset_conflict");
+        // A generated PNG can go straight into the pack with no open, paint,
+        // draft-list or save call. The original draft remains unsaved.
+        png["pngBase64"] = encodedPng(art->image);
+        const auto created = payload(agent.send(tool, png));
+        QVERIFY2(created["status"] == "saved", QJsonDocument(created).toJson().constData());
+        QCOMPARE(stages->count(), 1);
+        QCOMPARE(stages->item(0)->text(), "Saved · assets/nova/textures/item/created.png");
+        QVERIFY(!compare->isEnabled());
+        auto group = access->findChild<QPushButton *>("mcpReviewGroup");
+        QVERIFY(group && group->isVisible() && group->text().contains("(2)"));
+        group->click();
+        auto review = access->findChild<QDialog *>("mcpChangesDialog");
+        QVERIFY(review && review->isVisible());
+        QCOMPARE(review->findChild<QListWidget *>("changesetEntries")->count(), 2);
+        QVERIFY(!review->findChild<QLabel *>("changesetSummary")->text().contains("still working"));
+        review->close();
+        QVERIFY(!created["provisional"].toBool() && !created["dirty"].toBool());
+        QCOMPARE(nova::loadPng(folder + "created.png"), art->image);
+        QVERIFY(art->modified());
+        QVERIFY(!QFileInfo::exists(folder + "gem.png"));
+        QTRY_VERIFY(nova::EditorTestAccess::indexReady(window));
+        const auto saved = payload(agent.send("nova.drafts.save", {
+            {"documentId", result["documentId"]}, {"expectedRevision", result["revision"]}}));
+        QCOMPARE(saved["status"].toString(), "saved");
+        QCOMPARE(nova::loadPng(folder + "gem.png"), art->image);
+        agent.client.closeWriteChannel();
+        QTRY_COMPARE(agent.client.state(), QProcess::NotRunning);
+        QVERIFY(window.close());
+    }
     void copySource() {
         auto sheet = canvas(16, 32, qRgb(240, 0, 0));
         for (int y = 16; y < 32; ++y)
@@ -1435,6 +1648,19 @@ class TexturePixelsTest : public QObject {
         QVERIFY2(copied["provisional"].toBool(), QJsonDocument(copied).toJson().constData());
         const auto pixels = payload(agent.send("nova.texture.read", {{"assetId", copied["assetId"]}, {"frame", 1}}));
         QCOMPARE(pixels["pixels"]["palette"].toArray(), (QJsonArray{"#00f000"}));
+        const auto png = payload(agent.send("nova.texture.read", {{"assetId", copied["assetId"]},
+            {"frame", 1}, {"encoding", "png"},
+            {"region", QJsonObject{{"x", 1}, {"y", 3}, {"width", 6}, {"height", 4}}}}));
+        QVERIFY2(png["encoding"] == "png", QJsonDocument(png).toJson().constData());
+        const auto patch = png["pixels"].toObject();
+        QVERIFY(!patch.contains("rows") && !patch.contains("palette"));
+        QCOMPARE(patch["x"].toInt(), 1);
+        QCOMPARE(patch["height"].toInt(), 4);
+        agent.asset = copied["assetId"].toString();
+        agent.revision = png["revision"].toString();
+        const auto response = payload(agent.edit("nova.texture.put_pixels", patch));
+        QVERIFY2(response["pixelsChanged"] == 24, QJsonDocument(response).toJson().constData());
+        QVERIFY(payload(agent.edit("nova.edit.undo", {}))["changed"].toBool());
         QVERIFY(!QFileInfo::exists(root + "/assets/nova/textures/item/copied.png"));
         const auto doc = nova::EditorTestAccess::active(window);
         QVERIFY(doc && doc->animated());

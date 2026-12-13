@@ -167,6 +167,15 @@ class Phase4fKeyboardTests : public QObject {
         QTest::keyClick(QApplication::focusWidget(), Qt::Key_Tab, Qt::ControlModifier | Qt::ShiftModifier);
         settle(50);
         QCOMPARE(tabs->currentIndex(), first);
+        const int count = tabs->count();
+        const auto path = tabs->tabToolTip(first);
+        QTest::keyClick(QApplication::focusWidget(), Qt::Key_W, Qt::ControlModifier);
+        QTRY_COMPARE(tabs->count(), count - 1);
+        tabs->currentWidget()->setFocus();
+        QTest::keyClick(QApplication::focusWidget(), Qt::Key_T, Qt::ControlModifier | Qt::ShiftModifier);
+        QTRY_COMPARE(tabs->count(), count);
+        QCOMPARE(tabs->currentIndex(), first);
+        QCOMPARE(tabs->tabToolTip(first), path);
     }
     // Escape closes the workflow review and comparison windows.
     void escapeClosesReviewAndComparison() {

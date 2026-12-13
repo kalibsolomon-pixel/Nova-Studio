@@ -41,6 +41,7 @@ struct SchemaError {
 };
 SchemaError checkArguments(const QJsonValue &value, const QJsonObject &schema);
 const QJsonArray &toolDefinitions(); // full schemas, which every call is checked against
+QString toolDisplayName(const QString &tool);
 const QJsonArray &toolListing();     // what tools/list publishes (brief batch operations)
 // The native command behind a compact texture tool (nova.texture.put_pixels -> put_pixels); empty
 // for every other tool. These tools are mutations and need editing permission.

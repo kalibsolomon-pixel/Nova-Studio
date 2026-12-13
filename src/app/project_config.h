@@ -46,6 +46,7 @@ bool ensureAssetDirectory(const QString &root, const QString &relativeFile, QStr
 // Same rules for any project-relative file (used for .nova/... journal and sidecar folders).
 bool ensureProjectDirectory(const QString &root, const QString &relativeFile, QString *error = nullptr);
 // Component rules shared by the helpers above, without touching the disk.
+bool validProjectPathComponent(const QString &part);
 bool validProjectPath(const QString &relative);
 // True for an existing path that is a symlink, junction or other reparse point.
 bool reparsePoint(const QString &path);

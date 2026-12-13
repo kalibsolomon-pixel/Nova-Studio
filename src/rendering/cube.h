@@ -64,7 +64,7 @@ class Cube : public QOpenGLWidget, protected QOpenGLFunctions {
     QMatrix4x4 matrix(bool model = true) const;
     QImage captureFrame(int size, bool comparison, bool inventory);
     int captureSize = 0;
-    QString noticeText;
+    QString noticeText, compactNotice;
     QLabel *noticeLabel = nullptr; // child widget: shown on screen and in grabs
     void placeNotice();
     QLabel *emptyLabel = nullptr; // "nothing to preview" state, also a child widget
@@ -114,7 +114,7 @@ class Cube : public QOpenGLWidget, protected QOpenGLFunctions {
     // less than one line), so the fallback stays visible at any size or scale; text that
     // does not fit is elided. The full text is the banner's accessible name, the view's
     // accessible description and tooltip, and the Models / UV diagnostics.
-    void setNotice(const QString &text);
+    void setNotice(const QString &text, const QString &compact = {});
     QString notice() const { return noticeText; }
     // Lines of the banner for a text width and line budget: wrapped at words (anywhere in
     // over-long words), the last line elided with an ellipsis when text remains.

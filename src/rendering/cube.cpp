@@ -181,14 +181,15 @@ void Cube::updateEmptyState() {
 }
 // The notice is a child label over the GL view rather than QPainter output in paintGL:
 // painter output there reached only grabFramebuffer(), never the on-screen widget.
-void Cube::setNotice(const QString &text) {
-    if (noticeText == text)
+void Cube::setNotice(const QString &text, const QString &compact) {
+    if (noticeText == text && compactNotice == compact)
         return;
     // The view's own tooltip carries the full notice (the banner lets the mouse through so
     // orbiting works); keep any other tooltip, such as a shader log, untouched.
     if (toolTip() == noticeText)
         setToolTip(text);
     noticeText = text;
+    compactNotice = compact;
     setAccessibleDescription(text);
     if (!noticeLabel) {
         noticeLabel = new QLabel(this);
@@ -246,10 +247,14 @@ void Cube::placeNotice() {
     // At most a quarter of the view (at least one line), and never more than four lines.
     const int budget = std::clamp(int((height() * NoticeMaxShare - frame.height()) / lineHeight), 1, 4);
     const int textWidth = width - frame.width() - 2;
-    const auto lines = noticeLines(noticeText, noticeLabel->font(), textWidth, budget);
-    noticeLabel->setText(lines.join('\n'));
-    noticeLabel->setProperty("elided", lines.join('\n').remove('\n').remove(' ') !=
-                                           QString(noticeText).remove('\n').remove(' '));
+    auto display = noticeLines(noticeText, noticeLabel->font(), textWidth, budget).join('\n');
+    const bool shortened = QString(display).remove('\n').remove(' ') != QString(noticeText).remove('\n').remove(' ');
+    // In a shallow dock, the reason can crowd out what the preview actually shows.
+    // The full notice remains available to screen readers and in the tooltip.
+    if (budget == 1 && shortened && !compactNotice.isEmpty())
+        display = metrics.elidedText(compactNotice, Qt::ElideRight, textWidth);
+    noticeLabel->setText(display);
+    noticeLabel->setProperty("elided", shortened);
     noticeLabel->setGeometry(ui::SpaceL, ui::SpaceL, width, noticeLabel->sizeHint().height());
     noticeLabel->raise();
     if (toolTip().isEmpty())

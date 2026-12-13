@@ -45,6 +45,11 @@ in `%LOCALAPPDATA%\Nova Studio\Nova Studio\mcp\client-backups`.
 
 ## Saving, guides and style notes
 
+- **Create pixel art.** With editing access, an agent can send a complete drawing as palette rows
+  or a generated PNG in one `nova.texture.create_png` call. It opens as a draft unless the agent
+  requests `save: true` for the new texture. Existing files stay protected. See the
+  [pixel art example](MCP_TEXTURE_TOOLS.md#create-pixel-art-in-one-call).
+
 - **Edits are drafts until saved.** An agent's edits change the open documents in Nova Studio. Use
   **Save** (Ctrl+S) for the active document or **File › Save All** (Ctrl+Alt+Shift+S) to write every
   unsaved document into the pack; the status bar shows how many are unsaved. An agent with editing
@@ -54,6 +59,9 @@ in `%LOCALAPPDATA%\Nova Studio\Nova Studio\mcp\client-backups`.
   their editable layers, and animations write the PNG and its `.png.mcmeta` (one column) plus their
   editable source. If any part fails, the document stays unsaved and keeps its recovery copy.
   **Save All is not atomic:** each document is saved separately and the result shows which failed.
+  Open **MCP Integration › Access › Latest operation** after an agent saves. **Draft kept** rows come first.
+  Select one to see the reason, then choose **Open asset** to return to the unsaved work.
+  In a long list, **Show issue** or **Next issue** takes you directly to a file that needs attention.
 - **Texture editing.** With editing access, an agent can paint a whole region from a palette
   (`nova.texture.put_pixels`), replace colours (`nova.texture.palette_remap`), recolour by brightness
   (`nova.texture.gradient_map`) or erase (`nova.texture.erase`) in one call each. Combine these tools
@@ -71,10 +79,13 @@ in `%LOCALAPPDATA%\Nova Studio\Nova Studio\mcp\client-backups`.
   `nova.edit.undo` and `nova.edit.redo` move up to 32 of its own steps in one call.
 - **Documents.** `nova.asset.open` opens pack textures and pack models; `nova.asset.close` closes a
   document that has no unsaved changes and refuses one that has (Nova never discards edits for an agent).
-- **Agent efficiency.** An agent may send several calls at once: Nova runs them one at a time, in order,
+- **Agent efficiency.** When the agent knows texture names, it can include up to 64 in
+  [the first project lookup](MCP_TEXTURE_TOOLS.md#find-known-textures-in-the-first-call)
+  to get revisions and a ready-to-use selection for a bulk adjustment.
+  An agent may send several calls at once. Nova runs them one at a time, in order,
   and refuses only a sixth outstanding call (`busy`). Long bulk and workflow edits report progress when
   the client asks for it. Every tool carries MCP annotations (a title, read-only, destructive — only the
-  two saves — and idempotent hints). Nova also offers workflow-starter prompts (`retexture`, `audit-pack`,
+  two saves — and idempotent hints). Nova also offers workflow-starter prompts (`pixel-art`, `retexture`, `audit-pack`,
   `recolor-set`) and completes guide versions and topics for `nova://rules/{version}/{topic}`.
 - **Response size.** Edits accept `include: "summary"` to omit editor state. Clients that read only
   text can pass `verbosity: "full"` for the complete JSON result. The default text summary keeps
@@ -102,6 +113,125 @@ in `%LOCALAPPDATA%\Nova Studio\Nova Studio\mcp\client-backups`.
 
 Open **Resources › Agent Session…**, search for **Agent Session**, or choose
 **Open Agent Session…** from **MCP Integration**. Open a resource pack before starting a session.
+
+Choose **Return to editor** between messages to work on the pack while keeping your conversation,
+unsent message and access settings. The **Agent** button in the status bar shows the current
+access level. Click it to return to the conversation. Closing the session window ends access.
+
+To start from **Assets**, right-click a texture folder and choose **Create Pixel Art with Agent…**.
+Nova selects that folder for you. You can prepare a chat preview before starting the agent.
+Start a session when ready, review the message and choose **Send**. If you already have an
+unsent message, Nova keeps it and returns you to the conversation.
+
+Once the agent connects, choose a shortcut in the empty conversation or **Tasks…** under the
+message box. Anything you've already typed becomes the description. You can edit it before sending.
+With Nova tools connected, the welcome screen shows the active pack tab. **Retexture…** starts
+a task for an open PNG. **Find related assets…** works with textures and models. Switch tabs
+to change the suggested asset. Neither shortcut sends a request until you choose **Send**.
+
+Use the target list to choose a different open tab without leaving the task. A prepared
+request keeps its target when you return to the editor and switch tabs. If you close the
+target, change its active layer or frame, or resize it, choose **Edit task…** to review
+the target before sending. Selecting a different texture clears the previous image attachment.
+
+Even if your agent never starts the MCP bridge, you can request a pixel art preview and make
+variants in chat. Editing, open texture references and pack inspection require the bridge.
+For **Create pixel art**, choose an existing folder, a new filename and the size.
+
+- **Review in chat** asks the agent to reply with a drawing directly, without tool calls.
+  Nova previews one inline PNG or a JSON palette and pixel rows at the requested size.
+  Text-only agents can also return a complete static PNG as `{"pngBase64":"..."}` with
+  raw base64 and no other fields. The PNG must fit within 45 KiB. In an
+  editing session, **Open as draft** brings the preview into the editor. To use the drawing
+  immediately, choose **Create set…**, pick a block or item and check the three proposed paths.
+  **Create 3 files** writes the new PNG, model and blockstate or item definition together.
+  Cancelling leaves the drawing in chat. With a read-only bridge, **Use with editing…**
+  asks permission to restart the agent with editing access. Nova keeps your selected preview
+  even if the agent forgets the conversation. Nothing opens or saves automatically.
+  Choose **Make variant…** on a small preview to use its colours and
+  pixel rows as the starting point for a new drawing. Nova suggests a separate name and keeps
+  the result in chat by default.
+- **Open as a draft** asks the agent to create the drawing in the editor in one call.
+  Review it and press **Ctrl+S** when ready.
+- **Save the new PNG to the pack** asks for one call that creates and saves just this texture.
+  Both creation options require editing access.
+
+When the agent creates the requested PNG through Nova, the reply shows a preview from the
+editor. Choose **Show in editor** for an unsaved draft. For a saved PNG, choose **Create set…**
+to prepare a matching block or item set. Check the suggested ID and files, then choose **Create**.
+Nova reuses the PNG, so the agent can finish after drawing the texture.
+
+Use **Presets…** to choose a common square size or match the open texture or chat preview.
+In **Colours**, select **Use** to share the swatches shown. Choose **Active palette** for up to
+the first 62 colours of your palette. Choose **Open texture** or **Chat preview** to sample
+all its visible colours, including partial transparency, from an image up to 256 × 256 with
+at most 62 colours. Sampling shares colour values only. To share a reference image as well,
+check the separate reference option. For a chat preview with a fixed palette, Nova asks
+the agent for just the pixel rows.
+
+For **Create pixel art** or **Retexture the open texture**, you can **Include open texture as a
+reference**. The thumbnail shows the size and format. If you opt in, Nova sends the visible
+frame including unsaved edits. Agents that accept images receive a PNG up to 256 × 256 and
+45 KiB, stripped of file metadata. Text-only agents receive exact pixel rows for textures up to
+64 × 64 with at most 62 colours. Both formats skip a separate request to read pixels.
+If you change the reference before sending, reopen **Tasks…** to review the new frame.
+
+If Nova cannot preview a drawing, expand **Agent reply** to inspect the response. Choose
+**Revise request** to restore the task and edit it before sending again. This works for recent
+tasks in the same session while your message box is empty.
+
+For a stamp, highlight or other detail, choose **Retexture the open texture** and **Review overlay
+in chat**. The agent can return an inline PNG or indexed drawing without a tool call. Nova shows
+the original texture, the transparent overlay and the result side by side. The result uses your
+selection and layer settings locally. With editing access, choose **Apply to layer** to paint
+it over the active layer within the current selection. Transparent pixels preserve the artwork
+underneath. The edit stays unsaved and takes one undo step. If the texture, frame or layer has
+changed since you sent the task, request a new preview. Overlays support frames up to 256 × 256.
+
+For **Recolour a set of textures**, choose **All textures**, **Open tabs** or **This folder**.
+Open tabs includes new unsaved textures in the pack. This folder shows the files directly
+inside the folder shown below the list. Search by folder, filename or Minecraft ID. Check individual
+thumbnails or use **Select matches** to add a group. Your selection persists across searches.
+Press **Enter** to toggle a single match or **Down** to browse results and **Space** to check a row.
+When **Select matches** is unavailable, hover over it to see why.
+Turn on **Selected only** to review your picks and uncheck any you want to leave out. **Clear all** removes
+all selections. The message lists every selected path. Each task can include up to 64 textures,
+subject to space for opening more documents. Nova supplies the corresponding tool handles in order.
+In editing mode the task asks the agent to recolour the group in one call and check a labelled
+preview of up to 16 results. Chat shows before and after images for up to four changed textures,
+using the same comparisons as **Agent Changes**. Choose **Review…** beside a texture to jump to
+its latest comparison, or **Review changes** to inspect the full group before saving.
+
+If the pack has style notes, **Review notes…** shows what **Include pack style notes** will attach.
+It starts unchecked. Write or change these notes in **File › Project Properties**.
+
+**Use in message** puts the request in the message box. The line below shows the task and any
+selected references, palette or style notes. Edit the description at the bottom, or choose
+**Edit task…** to change the settings. Changing the heading or selected paths directly converts
+the request to a plain message and removes the task attachments. Undo restores them.
+Use the Up arrow to recall a task within the same session. These messages guide the agent.
+The session's access setting controls what Nova allows.
+
+### Review a group of changes
+
+Choose **Review changes** in Agent Session, **Agent Changes** on the MCP Integration Access tab,
+or **View › Panels › Agent Changes**. Select an
+asset to compare the original with the agent's version. **Open asset** takes you to its editor.
+After you accept or reject an edit, Nova moves to the next pending asset.
+
+Turn on **Pending only** to accept or reject the remaining edits without changing earlier decisions.
+With the filter off, **Accept All** and **Reject All** also replace earlier decisions. Review
+permission requests individually. Choose **Apply Decisions** when you're done. **Undo group** and
+**Redo group** act on accepted edits to existing documents. Accepting a draft leaves it unsaved.
+
+New documents stay outside group undo. For a new unsaved texture, choose **Close draft…** and
+then **Discard** to remove it, **Save** to keep it in the pack, or **Cancel** to leave it open.
+
+### Project context
+
+Nova includes the current project handles with prepared tool tasks. **Mention the open asset** adds
+its pack path and, when available, the asset ID and current revision. This lets the agent start
+with the requested operation. If a revision changes, the agent must refresh it before editing.
 
 The agent picker detects these agents on your PATH:
 
@@ -154,12 +284,14 @@ script. Nova saves the agent choice, custom path, and arguments in its settings.
   context use and cost.
 - The conversation shows plans, collapsible reasoning and tool cards, and formatted replies.
   Tool cards name the kind of action and the files involved. Links the agent sends are shown
-  but not opened or fetched; images and audio appear as a short note.
+  without opening or fetching them. Outside an explicit pixel art preview, images and audio
+  appear as a short note.
   Enter sends, Shift+Enter inserts a line break, and Up recalls previous prompts. Type `/` to
   list the agent’s commands. **Mention the open asset** adds the pack path of the document
-  open in Nova to your next message, so the agent can inspect it with Nova’s tools.
+  open in Nova to your next message. For an open texture, Nova also supplies its dimensions,
+  active layer and frame, selection bounds and current tool handles. Attaching pixels is optional.
   **Cancel turn** asks the agent to stop its current response. Edits through Nova appear in
-  **MCP Integration › Review changes**.
+  **MCP Integration › Access › Latest operation**.
 - **Show agent output** displays the last 16 KB of the agent’s standard error. Nova keeps that
   output and the conversation in memory and passes no connection code to the agent.
 

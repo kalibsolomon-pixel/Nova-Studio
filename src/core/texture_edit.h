@@ -30,7 +30,9 @@ bool parseColor(const QString &text, QRgb *color, bool *withAlpha = nullptr);
 bool compactCommand(const QString &command);
 // The canvas rectangle an edit reads or writes (the whole canvas when the call names none).
 QRect region(const QString &command, const QJsonObject &args, QSize canvas);
-// Validates every argument of a command against the canvas without allocating pixels.
+// Decode one small static PNG, keeping only the straight-alpha pixels.
+Failure decodePng(const QString &encoded, QImage &result);
+// Validates every argument of a command against the canvas without modifying it.
 Failure validate(const QString &command, const QJsonObject &args, QSize canvas);
 // Validates, then computes the layer's new pixels (Format_RGBA8888, layer size). selection is the
 // document's selection mask (null: no restriction). Nothing outside region changes.

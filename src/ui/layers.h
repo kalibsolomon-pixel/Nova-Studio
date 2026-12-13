@@ -2,11 +2,14 @@
 #pragma once
 #include "session.h"
 #include <QWidget>
+#include <utility>
 class QListWidget;
 class QSpinBox;
 class QSlider;
 class QPushButton;
 class QLabel;
+class QDockWidget;
+class QMenu;
 namespace nova {
 class LayersPanel : public QWidget {
     DocumentSession *session;
@@ -16,6 +19,8 @@ class LayersPanel : public QWidget {
     QSlider *opacitySlider;
     QLabel *empty;
     QPushButton *add, *remove, *duplicate, *rename, *up, *down, *transform;
+    QList<std::pair<QAction *, QPushButton *>> commandButtons;
+    void updateCommands();
     void run(LayerCommand command, int value = 0, const QString &name = {});
 
   public:
@@ -31,6 +36,7 @@ class LayersPanel : public QWidget {
     void renameLayer();
     void raiseLayer();
     void lowerLayer();
+    void populateMenu(QMenu *menu, QDockWidget *dock);
     void refreshIcons();
 };
 } // namespace nova

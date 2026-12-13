@@ -57,6 +57,8 @@ QJsonObject outputSchema(const QString &name) {
             add(key, QJsonArray{"integer", "array", "null"});
         add("styleNotes", "object");
         add("unsavedCount", "integer");
+        for (auto key : {"textures", "targets"})
+            fields[key] = QJsonObject{{"type", "array"}};
     } else if (name == "nova.guide.list") {
         for (auto key : {"guideVersions", "novaVersions", "topics"})
             add(key, "array");
@@ -500,8 +502,10 @@ void addEditingTools(QJsonArray &list, const QJsonObject &token, const QJsonArra
         {"assetId", "expectedRevision"});
     list.append(QJsonObject{{"name", "nova.texture.adjust_bulk"},
         {"description", "Apply shared colour adjustments to up to 64 pack textures, in order. Each asset has "
-                        "its own atomic undo step and result. Targets use their active layer and frame."},
+                        "its own atomic undo step and result. Targets use their active layer and frame. "
+                        "returnPreview=true adds a labelled contact sheet of the first 16 successful targets."},
         {"inputSchema", objectSchema({{"generation", token}, {"projectId", token},
+            {"returnPreview", boolean},
             {"targets", arrayField(bulkTarget, 1, 64)},
             {"operations", arrayField(QJsonObject{{"oneOf", bulkCommands}}, 1, 8)}},
             {"generation", "projectId", "targets", "operations"})},
@@ -525,6 +529,21 @@ void addEditingTools(QJsonArray &list, const QJsonObject &token, const QJsonArra
         {"source", described(textureAssetField(), "Copy this pack texture or cached vanilla:<path>, including animation.")},
         {"parameters", QJsonObject{{"oneOf", QJsonArray{
             commandSchema("texture", raster), commandSchema("animation", animationProperties), modelCreation}}}}};
+    const QJsonObject pixelArt{
+        {"projectId", token}, {"generation", token}, {"indexRevision", token},
+        {"namespace", creation["namespace"]}, {"path", creation["path"]},
+        {"palette", arrayField(stringField(9, "^#[a-fA-F0-9]{6}([a-fA-F0-9]{2})?$"), 1, 62)},
+        {"rows", arrayField(stringField(256, "^[0-9A-Za-z.]+$"), 1, 256)},
+        {"pngBase64", stringField(61440)}, {"save", boolean}, {"returnPreview", boolean}};
+    list.append(QJsonObject{{"name", "nova.texture.create_png"},
+        {"description", "Create a complete new texture in one call. Use namespace and path (e.g. item/ruby, "
+                        "no extension) in an existing textures folder. Supply equal-width rows and a palette "
+                        "(#RRGGBB or #RRGGBBAA, indices 0-9 a-z A-Z, . transparent), OR a static pngBase64 "
+                        "without a data URL. Up to 256x256, 64 KiB request. Opens an unsaved draft unless "
+                        "save=true. Never overwrites. returnPreview=true adds an enlarged image. Optional "
+                        "indexRevision rejects a changed index."},
+        {"inputSchema", objectSchema(pixelArt, {"generation", "projectId", "namespace", "path"})},
+        {"annotations", QJsonObject{{"readOnlyHint", false}, {"openWorldHint", false}}}});
     auto creationKeys = creation.keys();
     creationKeys.removeAll("source");
     creationKeys.removeAll("parameters");
@@ -620,16 +639,16 @@ void addCompactTextureTools(QJsonArray &list, const QJsonObject &token) {
             {"annotations", QJsonObject{{"readOnlyHint", false}, {"openWorldHint", false}}}});
     };
     add("nova.texture.put_pixels",
-        "Write a rectangle of pixels from a palette in one edit. rows[r] has one character per pixel: a palette "
-        "index (0-9 = 0..9, a-z = 10..35, A-Z = 36..61) or '.' to keep that pixel. Replaces RGBA exactly unless "
-        "mode is \"over\". Edits the open document in memory; it is not saved.",
+        "Write one rectangle on the active layer. Supply a static pngBase64 matching width and height OR "
+        "palette and rows (indices 0-9a-zA-Z, '.' keeps a pixel). PNG transparency clears pixels in replace "
+        "mode. Use over to composite. One unsaved edit.",
         {{"x", rect["x"]}, {"y", rect["y"]}, {"width", rect["width"]}, {"height", rect["height"]},
+         {"pngBase64", stringField(61440)},
          {"palette", described(arrayField(color, 1, 62), "Up to 62 colours #RRGGBB or #RRGGBBAA.")},
          {"rows", described(arrayField(stringField(256, "^[0-9A-Za-z.]+$"), 1, 256),
                             "One string per pixel row, top to bottom; height rows of width characters.")},
-         {"mode", choice({"replace", "over"}, "replace (default): set each pixel to the palette RGBA exactly; over: "
-                                              "composite the palette colour over the pixel.")}},
-        {"x", "y", "width", "height", "palette", "rows"});
+         {"mode", choice({"replace", "over"}, "replace (default): write RGBA. over: composite onto existing pixels.")}},
+        {"x", "y", "width", "height"});
     add("nova.texture.palette_remap",
         "Replace colours in one edit; unmatched pixels are unchanged and each pixel is matched against its original "
         "colour (the first matching mapping wins). #RRGGBB keeps each pixel's alpha. Edits the open document in "
@@ -784,6 +803,7 @@ QString toolTitle(const QString &name) {
         {"nova.edit.redo", "Redo"}, {"nova.guide.list", "List guides"}, {"nova.guide.get", "Read guide"},
         {"nova.drafts.list", "List open documents"}, {"nova.drafts.adopt", "Adopt open document"},
         {"nova.drafts.save", "Save document"}, {"nova.drafts.save_all", "Save all documents"},
+        {"nova.texture.create_png", "Create PNG texture"},
         {"nova.texture.put_pixels", "Put pixels"}, {"nova.texture.palette_remap", "Remap colours"},
         {"nova.texture.gradient_map", "Gradient map"}, {"nova.texture.harmonize_palette", "Harmonize palette"}, {"nova.texture.erase", "Erase region"},
         {"nova.vanilla.list", "List vanilla textures"}, {"nova.vanilla.texture", "Vanilla texture image"},
@@ -806,7 +826,11 @@ const QJsonArray &tools() {
         };
         const auto generation = stringField(64, "^[a-f0-9]{64}$");
         const auto asset = stringField(64, "^[a-f0-9]{64}$");
-        add("nova.project.info", "Describe the explicitly authorized active resource pack.", {}, {});
+        add("nova.project.info", "Describe the authorized pack. Optional textures resolves up to 64 exact names "
+            "in order, including assetId and open document revision, layer and selection. When all are ready, "
+            "pass targets directly to nova.texture.adjust_bulk. No files are opened in the editor.",
+            {{"textures", described(arrayField(stringField(284, "^[a-z0-9_:./-]+$"), 1, 64),
+                "Unique Minecraft texture IDs (nova:item/gem) or pack paths (assets/nova/textures/item/gem.png).")}}, {});
         add("nova.assets.list", "Page through indexed resource pack assets.",
             {{"generation", generation},
              {"category", QJsonObject{{"type", "string"}, {"enum", QJsonArray::fromStringList(categories())}}},
@@ -921,8 +945,10 @@ const QJsonArray &tools() {
         add("nova.texture.read",
             "Read exact pixels from an open texture draft, a pack PNG, or the verified local vanilla cache. "
             "Copy indexed pixels (x, y, width, height, palette and rows) into put_pixels; over 62 colours "
-            "returns rows of concatenated 8-digit RRGGBBAA hex pixels. Palette summary is sorted by luma.",
+            "returns rows of concatenated 8-digit RRGGBBAA hex pixels. encoding=png gives put_pixels-ready "
+            "pngBase64 up to 45 KiB decoded. Palette summary is sorted by luma.",
             {{"generation", generation}, {"projectId", generation},
+             {"encoding", QJsonObject{{"type", "string"}, {"enum", QJsonArray{"auto", "png"}}}},
              {"assetId", described(textureAssetField(),
                                    "A pack texture assetId or vanilla:<path> from nova.vanilla.list.")},
              {"region", described(readRegion, "Read a rectangle inside the selected image, at most 256 by 256.")},
@@ -959,7 +985,7 @@ const QJsonArray &tools() {
              {"paths", described(arrayField(stringField(256, "^(pack\\.mcmeta|assets/[a-z0-9_.-]+/[a-z0-9_./-]+)$"), 1, 32),
                                  "Only these saved pack files; defaults to the whole pack.")}},
             {"generation", "projectId"}, false);
-        const auto migrateVersion = described(stringField(16, "^[0-9]{1,3}(\.[0-9]{1,3}){1,2}$"),
+        const auto migrateVersion = described(stringField(16, R"(^[0-9]{1,3}(\.[0-9]{1,3}){1,2}$)"),
                                               "A Minecraft Java version from Nova's registry, such as 26.1.");
         const QJsonObject migrateFields{{"generation", current}, {"projectId", project},
             {"target_version", migrateVersion},
@@ -1243,12 +1269,18 @@ struct Prompt {
 };
 const QList<Prompt> &prompts() {
     static const QList<Prompt> list{
+        {"pixel-art", "Create pixel art",
+         "Draw a new texture in a single Nova call and return a preview of the draft.",
+         {"asset", "goal"},
+         "Create pixel art for {asset}. Goal: {goal}. Use nova.project.info once for projectId and generation "
+         "if unknown. Call nova.texture.create_png with namespace, path without extension, palette and rows "
+         "or a generated pngBase64. Set returnPreview=true. Leave the new texture as an unsaved draft for review."},
         {"retexture", "Retexture an asset",
          "Edit one pack texture in Nova, checking it against vanilla and validating before saving.",
          {"asset", "goal"},
          "Retexture {asset} in the authorized Nova resource pack. Goal: {goal}.\n"
-         "1. nova.project.info for generation, projectId and the Minecraft version; read nova://project/style-notes.\n"
-         "2. nova.assets.list (search) for the assetId, then nova.asset.open for its revision.\n"
+         "1. nova.project.info with textures for the exact ID or pack path, generation, projectId and style notes.\n"
+         "2. Use the returned assetId and revision. Use nova.assets.list for a search, nova.asset.open only if closed.\n"
          "3. Compare with vanilla: nova.asset.preview_image with assetIds [assetId, \"vanilla:<path>\"], "
          "pixelGrid true; nova.texture.read for exact pixels.\n"
          "4. Edit with nova.edit.batch (select_* to limit the area, layer_select for the layer) or "
@@ -1265,11 +1297,10 @@ const QList<Prompt> &prompts() {
          {"search", "adjustment"},
          "Recolour the pack textures matching \"{search}\": {adjustment}.\n"
          "1. nova.project.info, then nova.assets.list with that search.\n"
-         "2. Preview the plan on one texture with nova.edit.preview.\n"
-         "3. nova.texture.adjust_bulk with expectedRevision \"current\" for up to 64 targets (send "
-         "_meta.progressToken to follow progress); each target is its own undo step.\n"
-         "4. nova.asset.preview_image with assetIds for a contact sheet of the results, then "
-         "nova.workflow.validate_changes."}};
+         "2. Use nova.texture.adjust_bulk with returnPreview=true and expectedRevision \"current\" "
+         "for up to 64 targets. Send _meta.progressToken to follow progress. Each target is its own undo step.\n"
+         "3. Check the contact sheet and each result. Use nova.asset.preview_image for any remaining "
+         "targets and nova.workflow.validate_changes to check the edits."}};
     return list;
 }
 bool validId(const QJsonValue &value) {
@@ -1318,6 +1349,7 @@ SchemaError checkArguments(const QJsonValue &value, const QJsonObject &schema) {
     return check(value, schema, {}, schema["$defs"].toObject());
 }
 const QJsonArray &toolDefinitions() { return tools(); }
+QString toolDisplayName(const QString &tool) { return toolTitle(tool); }
 const QJsonArray &toolListing() { return listedTools(); }
 bool nativeTextureCommand(const QString &command) { return nativeTextureCommands().contains(command); }
 QString compactTextureCommand(const QString &tool) {
@@ -1345,6 +1377,8 @@ QJsonObject humanSummaryFields(const QJsonObject &payload) {
 }
 QJsonObject humanSummary(const QJsonObject &payload) {
     auto summary = humanSummaryFields(payload);
+    if (payload.contains("targets") && payload.contains("textures"))
+        summary["targets"] = payload["targets"];
     for (const auto key : {"pixels", "colorCount", "visiblePixels", "text", "counts", "saved", "failed", "stageOutcomes"})
         if (payload.contains(key))
             summary[key] = payload[key];
@@ -1355,7 +1389,7 @@ QJsonObject humanSummary(const QJsonObject &payload) {
         QJsonArray items;
         for (const QJsonValue &value : rows) {
             auto row = humanSummaryFields(value.toObject());
-            for (const auto field : {"topic", "title", "uri", "documentOpen", "animated", "colorCount"})
+            for (const auto field : {"topic", "title", "uri", "documentOpen", "animated", "colorCount", "texture"})
                 if (value.toObject().contains(field))
                     row[field] = value[field];
             if (!row.isEmpty())

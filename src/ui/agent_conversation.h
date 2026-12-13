@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 #include <QHash>
+#include <QImage>
 #include <QScrollArea>
 #include <QTimer>
 
 class QJsonArray;
 class QJsonObject;
 class QVBoxLayout;
+class QPushButton;
 
 namespace nova {
 QString agentDisplayText(QString text, int limit = 4000);
@@ -19,6 +21,18 @@ class AgentConversation final : public QScrollArea {
     void add(Speaker speaker, const QString &text);
     // A non-text content block (resource_link, image, audio, resource): a link or a short placeholder.
     void addContent(Speaker speaker, const QJsonObject &content);
+    struct ArtworkActions { QPushButton *open, *variant, *createSet, *upgrade; };
+    enum class ArtworkState { ReadOnly, Preview, Draft, Saved };
+    struct OverlayPreview {
+        QImage before, after;
+        QString problem;
+        bool clipped = false;
+    };
+    ArtworkActions showArtwork(const QImage &pixels, const QString &path, ArtworkState state,
+                               const OverlayPreview *overlay = nullptr);
+    QPushButton *showArtworkError(const QString &error, const QString &reply);
+    struct TextureChange { QString path; QImage before, after; };
+    QList<QPushButton *> showTextureChanges(const QList<TextureChange> &changes);
     void showTool(const QJsonObject &update);
     void showPlan(const QJsonArray &entries);
     void finishTurn();

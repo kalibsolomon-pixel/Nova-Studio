@@ -10,7 +10,14 @@ struct AnimationExport {
     bool ok() const { return !png.isEmpty() && !mcmeta.isEmpty(); }
 };
 bool supportedAnimationTarget(const QString &target);
+// Spritesheets may exceed the per-frame editing limit. Check the whole sheet's
+// dimensions and byte budget before decoding, including in thumbnail workers.
+QImage decodeMinecraftSheet(QByteArray bytes, QString *error = nullptr);
 QSize minecraftFrameSize(QSize sheet, const QJsonObject &animation, QString *error = nullptr);
+// Read or edit timing without rendering a sheet or replacing editable source frames.
+QJsonObject minecraftAnimationMetadata(const AnimationState &state, QSize frame, QStringList *diagnostics = nullptr);
+bool applyAnimationMetadata(AnimationState &state, QSize sheet, const QJsonObject &metadata, QString *error,
+                            const AnimationLimits &limits = {});
 bool parseAnimation(const QImage &sheet, const QJsonObject &metadata, const QString &target,
                     AnimationState *state, QString *error, const AnimationLimits &limits = {});
 AnimationExport planAnimationExport(const Document &document, int columns = 1,

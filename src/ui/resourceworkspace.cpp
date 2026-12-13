@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "batchdialog.h"
 #include "creation.h"
+#include "jsoneditor.h"
 #include "harmonizer_dialog.h"
 #include "migrate_dialog.h"
 #include "fabric_testing.h"
@@ -9,6 +10,7 @@
 #include "scope.h"
 #include "panels.h"
 #include "resourcetools.h"
+#include "theme.h"
 #include "window.h"
 #include <QtWidgets>
 namespace nova {
@@ -187,7 +189,9 @@ void Window::showProblems(bool validate) {
                                    modelPanel->catalog(),
                                    modelPanel->documentSources()};
         };
-        resourceTools->navigate = [this](const QString &path) { openProblemAsset(path); };
+        resourceTools->navigate = [this](const QString &path, int line, const QString &message) {
+            openProblemAsset(path, line, message);
+        };
         if (fabricTest)
             resourceTools->setMinecraftWarnings(fabricTest->resourceWarnings());
         resourceTools->changed = [this](const QStringList &paths) {
@@ -200,7 +204,122 @@ void Window::showProblems(bool validate) {
     if (validate)
         resourceTools->validate();
 }
-void Window::openProblemAsset(const QString &path) {
+namespace {
+void previewProblemSource(QWidget *parent, const QString &path, QIODevice &file, int line, const QString &message) {
+    QDialog dialog(parent);
+    dialog.setObjectName("problemSourceDialog");
+    dialog.setWindowTitle(QFileInfo(path).fileName() + " · Read only");
+    auto layout = new QVBoxLayout(&dialog);
+    if (!message.isEmpty()) {
+        auto explanation = new QLabel;
+        explanation->setObjectName("problemSourceMessage");
+        explanation->setTextFormat(Qt::PlainText);
+        explanation->setWordWrap(true);
+        explanation->setTextInteractionFlags(Qt::TextSelectableByMouse);
+        explanation->setFont(ui::font(ui::Type::Strong));
+        explanation->setText(message);
+        layout->addWidget(explanation);
+    }
+    auto location = ui::hint(path);
+    location->setTextFormat(Qt::PlainText);
+    location->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    layout->addWidget(location);
+    auto controls = new QHBoxLayout;
+    auto search = new QLineEdit;
+    search->setObjectName("problemSourceFind");
+    search->setAccessibleName("Find in source");
+    search->setPlaceholderText("Find in source…");
+    search->setClearButtonEnabled(true);
+    search->addAction(ui::lineIcon("search"), QLineEdit::LeadingPosition);
+    controls->addWidget(search, 1);
+    auto previous = ui::iconButton("previous", "Previous match (Shift+Enter)", "problemSourcePrevious");
+    auto next = ui::iconButton("next", "Next match (Enter)", "problemSourceNext");
+    controls->addWidget(previous);
+    controls->addWidget(next);
+    auto jump = new QPushButton(QString("Reported line %1").arg(line));
+    jump->setObjectName("jumpToIssue");
+    jump->setAutoDefault(false);
+    jump->setVisible(line > 0);
+    controls->addWidget(jump);
+    layout->addLayout(controls);
+    auto text = new ui::JsonEditor;
+    text->setObjectName("problemSource");
+    text->setAccessibleName("Read-only source");
+    text->setReadOnly(true);
+    text->setLineWrapMode(QPlainTextEdit::NoWrap);
+    constexpr qint64 limit = 2 * 1024 * 1024;
+    text->setPlainText(QString::fromUtf8(file.read(limit)));
+    layout->addWidget(text, 1);
+    if (!file.atEnd())
+        layout->addWidget(ui::hint("Only the first 2 MiB are shown."));
+    auto buttons = new QDialogButtonBox(QDialogButtonBox::Close);
+    buttons->button(QDialogButtonBox::Close)->setAutoDefault(false);
+    auto result = ui::hint({});
+    result->setObjectName("problemSourceStatus");
+    auto footer = new QHBoxLayout;
+    footer->addWidget(result, 1);
+    footer->addWidget(buttons);
+    layout->addLayout(footer);
+    QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    const auto showLine = [=] {
+        result->setText(QString("Line %1 of %2").arg(text->textCursor().blockNumber() + 1).arg(text->blockCount()));
+    };
+    QObject::connect(text, &QPlainTextEdit::cursorPositionChanged, &dialog, showLine);
+    showLine();
+    if (line > 0) {
+        auto block = text->document()->findBlockByNumber(line - 1);
+        jump->setEnabled(block.isValid());
+        if (block.isValid()) {
+            text->markLine(line);
+            QObject::connect(jump, &QPushButton::clicked, &dialog, [=] {
+                text->setTextCursor(QTextCursor(block));
+                text->centerCursor();
+                text->setFocus();
+                showLine();
+            });
+            QTimer::singleShot(0, jump, &QPushButton::click);
+        } else
+            result->setText("The reported line is outside this preview.");
+    }
+    auto find = [=](bool backwards) {
+        if (search->text().isEmpty())
+            return;
+        const auto flags = backwards ? QTextDocument::FindBackward : QTextDocument::FindFlags{};
+        auto hit = text->document()->find(search->text(), text->textCursor(), flags);
+        if (hit.isNull()) {
+            const int from = backwards ? text->document()->characterCount() - 1 : 0;
+            hit = text->document()->find(search->text(), from, flags);
+        }
+        if (hit.isNull())
+            result->setText("No matches in this preview.");
+        else {
+            text->setTextCursor(hit);
+            text->centerCursor();
+            showLine();
+        }
+    };
+    previous->setEnabled(false);
+    next->setEnabled(false);
+    QObject::connect(search, &QLineEdit::textChanged, &dialog, [=](const QString &query) {
+        previous->setEnabled(!query.isEmpty());
+        next->setEnabled(!query.isEmpty());
+        showLine();
+    });
+    QObject::connect(next, &QToolButton::clicked, &dialog, [=] { find(false); });
+    QObject::connect(previous, &QToolButton::clicked, &dialog, [=] { find(true); });
+    QObject::connect(search, &QLineEdit::returnPressed, &dialog,
+                     [=] { find(QApplication::keyboardModifiers().testFlag(Qt::ShiftModifier)); });
+    auto focus = new QShortcut(QKeySequence::Find, &dialog);
+    QObject::connect(focus, &QShortcut::activated, search, [search] {
+        search->setFocus();
+        search->selectAll();
+    });
+    dialog.resize(680, 500);
+    dialog.exec();
+}
+} // namespace
+
+void Window::openProblemAsset(const QString &path, int line, const QString &message) {
     mcp::Scope scope(project);
     auto file = scope.open(path);
     const bool standardAsset = mcp::logicalAsset(path);
@@ -226,37 +345,48 @@ void Window::openProblemAsset(const QString &path) {
             openRelatedAsset(path);
         else
             openTexture(project + '/' + path);
-    } else if (modelPanel->catalog()->failure(path).isEmpty() &&
+    } else if (!line && modelPanel->catalog()->failure(path).isEmpty() &&
                (!mc::Location::fromAsset(path, "models").isEmpty() ||
                 !mc::Location::fromAsset(path, "items").isEmpty() ||
                 !mc::Location::fromAsset(path, "blockstates").isEmpty())) {
         file.reset();
         openModelAsset(path);
-    } else {
-        QDialog dialog(this);
-        dialog.setWindowTitle(path);
-        auto layout = new QVBoxLayout(&dialog);
-        auto text = new QPlainTextEdit;
-        text->setReadOnly(true);
-        text->setPlainText(QString::fromUtf8(file->read(2 * 1024 * 1024)));
-        layout->addWidget(text);
-        dialog.resize(650, 500);
-        dialog.exec();
-    }
+    } else
+        previewProblemSource(this, path, *file, line, message);
 }
-void Window::createResourceAsset() {
-    ResourceContext c{project, nav.selected, nav.directory, collection, modelPanel->catalog()};
-    createAssetDialog(c, this, [this](const QStringList &paths) {
+bool Window::createResourceAsset(const QString &sourceTexture, const QImage &artwork,
+                                 const std::function<bool()> &canCreate) {
+    ResourceContext c{project, sourceTexture.isEmpty() ? nav.selected : sourceTexture,
+                      nav.directory, collection, modelPanel->catalog()};
+    auto conflict = [this, root = project, canCreate](const QString &path) -> QString {
+        if (project != root)
+            return "The active pack changed. Reopen Create Minecraft Asset.";
+        if (canCreate && !canCreate())
+            return "The original editing session is no longer connected.";
+        const auto absolute = root + '/' + path;
+        if (path.endsWith(".png")) {
+            for (const auto &doc : session.all())
+                if (doc->path.compare(absolute, Qt::CaseInsensitive) == 0)
+                    return "An open texture already uses " + path;
+            const auto editable = nativeDocumentPath(root, absolute);
+            if (editable.isEmpty() || QFileInfo::exists(editable) || QFileInfo::exists(absolute + ".mcmeta"))
+                return "Check the editable source and animation metadata for " + path;
+        }
+        if (modelPanel->openModelAssets().contains(path, Qt::CaseInsensitive))
+            return "An open model already uses " + path;
+        return {};
+    };
+    return createAssetDialog(c, this, model, !sourceTexture.isEmpty(), artwork, conflict,
+                             [this](const QStringList &paths, const QString &open) {
         pendingChanges += paths;
         indexDebounce->start(25);
-        const auto modelPath = std::find_if(paths.begin(), paths.end(), [](const QString &path) {
-            return !mc::Location::fromAsset(path, "models").isEmpty();
-        });
-        if (modelPath != paths.end()) {
-            modelPanel->catalog()->refreshLocal(paths);
-            openModelAsset(*modelPath);
-        }
-        statusBar()->showMessage("Assets created", 6000);
+        modelPanel->catalog()->refreshLocal(paths);
+        statusBar()->showMessage(paths.size() == 1 ? "Created " + paths.first()
+                                                   : QString("Created %1 files").arg(paths.size()), 6000);
+        if (open.endsWith(".png"))
+            openTexture(project + '/' + open);
+        else if (!open.isEmpty())
+            openModelAsset(open);
     });
 }
 void Window::paletteHarmonizer() {

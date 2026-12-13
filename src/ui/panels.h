@@ -7,9 +7,12 @@
 #include <functional>
 
 class QComboBox;
+class QLabel;
 class QLineEdit;
 class QListWidget;
+class QPushButton;
 class QSpinBox;
+class QStackedLayout;
 class QSlider;
 class QToolButton;
 namespace nova {
@@ -25,15 +28,17 @@ class ColorPanel : public QWidget {
     QSpinBox *channel[3], *rgb[3], *alpha;
     QSlider *slider[3];
     QLineEdit *hex;
-    QWidget *recentRow;
-    SwatchGrid *grid;
+    SwatchGrid *recent, *grid;
+    QToolButton *saveRecent;
+    QLabel *recentHint, *paletteHint;
     bool updating = false;
     void pull();
     void push(QRgb c);
     void rebuildPalettes(const QString &select = {});
     void rebuildRecent();
     Palette *editable();
-    void persist();
+    bool persist(PaletteStore &next, QString selected = {});
+    void replaceActive(Palette palette);
 
   public:
     ColorPanel(ToolState *state, PaletteStore *store, QWidget *parent = nullptr);
@@ -50,13 +55,17 @@ class HistoryPanel : public QWidget {
     DocumentSession *session;
     std::shared_ptr<Document> document;
     QListWidget *list;
+    QLabel *position;
+    QStackedLayout *pages;
+    QPushButton *goToSaved;
     bool updating = false;
     // What the list last showed: refresh() is a no-op while none of it changed.
     struct Shown {
         QUuid instance;
         quint64 serial = 0;
         int count = -1, cursor = -1;
-        QRgb disabled = 0, text = 0;
+        int saved = -1;
+        bool original = false;
         bool operator==(const Shown &) const = default;
     };
     Shown shown;

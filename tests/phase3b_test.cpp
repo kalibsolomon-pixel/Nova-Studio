@@ -5,6 +5,7 @@
 // are unambiguous and destructive keys are scoped to the document area.
 #include "layers.h"
 #include "modelpanel.h"
+#include "panels.h"
 #include "creation.h"
 #include "imageops.h"
 #include "theme.h"
@@ -19,6 +20,7 @@ class EditorTestAccess {
     static QDockWidget *dock(Window &w, const char *name) { return w.findChild<QDockWidget *>(name); }
     static Preferences &preferences(Window &w) { return w.preferences; }
     static ModelPanel *models(Window &w) { return w.modelPanel; }
+    static void related(Window &w, const QString &path) { w.showRelatedAssets(path); }
     static void openTexture(Window &w, const QString &path) { w.openTexture(path); }
     static QByteArray layout(Window &w) { return w.currentLayout(); }
     static void closeTexture(Window &w) { emit w.tabs->tabCloseRequested(w.tabs->currentIndex()); }
@@ -100,6 +102,247 @@ class Phase3BTests : public QObject {
     }
 
   private slots:
+    void createMissingReference() {
+        const auto pack = makePack(temporary.filePath("missing-reference"));
+        const auto source = QString("assets/nova/models/block/orphan.json");
+        QFile file(pack + '/' + source);
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        file.write(R"({"textures":{"all":"nova:block/ruby"}})");
+        file.close();
+        auto window = open("missing-reference.ini", pack);
+        QVERIFY(window && window->activeCanvas());
+        const auto path = QString("assets/nova/textures/block/ruby.png");
+        QTRY_VERIFY(EditorTestAccess::models(*window)->catalog()->dependencies(source).contains(path));
+        EditorTestAccess::related(*window, source);
+        auto dialog = window->findChild<QDialog *>("relatedAssetsDialog");
+        auto list = dialog->findChild<QListWidget *>("relatedAssetsList");
+        auto create = dialog->findChild<QPushButton *>("relatedAssetsCreate");
+        QVERIFY(!list->findItems(path, Qt::MatchContains).isEmpty());
+        list->setCurrentItem(list->findItems(path, Qt::MatchContains).first());
+        QVERIFY(create->isVisible());
+        QVERIFY(!dialog->findChild<QPushButton *>("relatedAssetsOpen")->isEnabled());
+        QTimer::singleShot(50, window.get(), [&] {
+            auto form = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+            QVERIFY(form);
+            auto close = qScopeGuard([form] { if (form->isVisible()) form->reject(); });
+            QCOMPARE(form->findChild<QComboBox *>("assetType")->currentText(), "Texture template");
+            QCOMPARE(form->findChild<QLineEdit *>("assetIdentifier")->text(), "nova:block/ruby");
+            auto apply = form->findChild<QPushButton *>("createAssetApply");
+            QTRY_VERIFY(apply->isEnabled());
+            QVERIFY(!QFileInfo::exists(pack + '/' + path));
+            apply->click();
+        });
+        create->click();
+        QVERIFY(QFileInfo::exists(pack + '/' + path));
+        QCOMPARE(window->activeCanvas()->document->path, pack + '/' + path);
+        QVERIFY(!create->isVisible());
+        QVERIFY(dialog->findChild<QPushButton *>("relatedAssetsOpen")->isEnabled());
+    }
+    void exploreRelatedBeyondFirstPage() {
+        const auto pack = makePack(temporary.filePath("related-navigation"));
+        for (int i = 0; i < 78; ++i) {
+            QFile file(pack + QString("/assets/nova/models/block/tile_%1.json").arg(i, 2, 10, QChar('0')));
+            QVERIFY(file.open(QIODevice::WriteOnly));
+            file.write(R"({"textures":{"all":"nova:block/t1"}})");
+        }
+        auto window = open("reference-pages.ini", pack);
+        QVERIFY(window && window->activeCanvas());
+        const auto origin = window->activeCanvas()->document;
+        const auto texture = QString("assets/nova/textures/block/t1.png");
+        QTRY_COMPARE(EditorTestAccess::models(*window)->catalog()->dependents(texture, false).size(), 78);
+        EditorTestAccess::related(*window, texture);
+        auto dialog = window->findChild<QDialog *>("relatedAssetsDialog");
+        QVERIFY(dialog);
+        auto list = dialog->findChild<QListWidget *>("relatedAssetsList");
+        auto search = dialog->findChild<QLineEdit *>("relatedAssetsFilter");
+        auto path = dialog->findChild<QLabel *>("relatedAssetsPath");
+        auto previous = dialog->findChild<QPushButton *>("relatedAssetsPrevious");
+        auto explore = dialog->findChild<QPushButton *>("relatedAssetsExplore");
+        QCOMPARE(list->count(), 64);
+        dialog->findChild<QPushButton *>("relatedAssetsPageNext")->click();
+        QCOMPARE(list->count(), 14);
+        list->setCurrentRow(13);
+        explore->click();
+        QVERIFY(path->text().endsWith("tile_77.json"));
+        QVERIFY(!list->findItems(texture, Qt::MatchContains).isEmpty());
+        previous->click();
+        QCOMPARE(list->currentRow(), 13);
+        QCOMPARE(list->count(), 14);
+        search->setText("USES tile_74");
+        QCOMPARE(list->count(), 1);
+        QVERIFY(list->currentItem()->text().contains("tile_74.json"));
+        explore->click();
+        QVERIFY(path->text().endsWith("tile_74.json"));
+        QVERIFY(search->text().isEmpty());
+        previous->click();
+        QCOMPARE(search->text(), "USES tile_74");
+        QCOMPARE(path->text(), texture);
+        QCOMPARE(window->activeCanvas()->document, origin);
+        search->setText("missing item");
+        QVERIFY(!explore->isEnabled());
+        search->clear();
+        QTest::qWait(60);
+        if (qEnvironmentVariableIsSet("NOVA_AGENT_EVIDENCE"))
+            dialog->grab().save(qEnvironmentVariable("NOVA_AGENT_EVIDENCE") + "/related-pages.png");
+        dialog->close();
+    }
+    void useOperationInBatch() {
+        const auto pack = makePack(temporary.filePath("operation-batch"));
+        auto window = open("batch-operation.ini", pack);
+        QVERIFY(window && window->activeCanvas());
+        const auto doc = window->activeCanvas()->document;
+        const auto before = doc->image;
+        auto adjust = window->findChild<QAction *>("op-hue_saturation");
+        QVERIFY(adjust && adjust->isEnabled());
+        bool transferred = false;
+        QTimer::singleShot(60, window.get(), [&] {
+            auto dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+            QVERIFY(dialog);
+            auto close = qScopeGuard([dialog] { if (dialog->isVisible()) dialog->reject(); });
+            QCOMPARE(dialog->objectName(), "operationDialog");
+            dialog->findChild<QSpinBox *>("param-hue")->setValue(74);
+            auto batch = dialog->findChild<QPushButton *>("operationBatch");
+            QVERIFY(batch && batch->isVisible());
+            QTRY_VERIFY(batch->isEnabled());
+            QTimer::singleShot(80, window.get(), [&] {
+                auto form = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+                QVERIFY(form);
+                auto close = qScopeGuard([form] { form->reject(); });
+                QCOMPARE(form->objectName(), "batchDialog");
+                QCOMPARE(form->findChild<QSpinBox *>("param-hue")->value(), 74);
+                QCOMPARE(form->findChild<QListWidget *>("batchTargets")->count(), 3);
+                auto run = form->findChild<QPushButton *>("batchRun");
+                QVERIFY(!run->isEnabled());
+                form->findChild<QPushButton *>("batchDryRun")->click();
+                QVERIFY(run->isEnabled());
+                auto summary = form->findChild<QLabel *>("batchSummary");
+                QCOMPARE(summary->text(), "3 ready");
+                QTRY_VERIFY(summary->height() >= summary->heightForWidth(summary->width()));
+                if (qEnvironmentVariableIsSet("NOVA_AGENT_EVIDENCE"))
+                    form->grab().save(qEnvironmentVariable("NOVA_AGENT_EVIDENCE") + "/batch-settings.png");
+                transferred = true;
+            });
+            batch->click();
+        });
+        adjust->trigger();
+        QVERIFY(transferred);
+        QCOMPARE(doc->image, before);
+        QVERIFY(!doc->modified());
+    }
+    void linkedAssetPreviewAndCreate() {
+        const auto pack = makePack(temporary.filePath("linked-assets"));
+        auto window = open("linked-assets.ini", pack);
+        QVERIFY(window);
+        QTimer::singleShot(50, window.get(), [&] {
+            auto form = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+            QVERIFY(form);
+            auto close = qScopeGuard([form] { if (form->isVisible()) form->reject(); });
+            QCOMPARE(form->objectName(), "createAssetDialog");
+            auto type = form->findChild<QComboBox *>("assetType");
+            auto id = form->findChild<QLineEdit *>("assetIdentifier");
+            auto reuse = form->findChild<QCheckBox *>("reuseTexture");
+            auto ref = form->findChild<QLineEdit *>("assetReference");
+            auto size = form->findChild<QSpinBox *>("assetTextureSize");
+            auto files = form->findChild<QTreeWidget *>("assetFiles");
+            auto issue = form->findChild<QLabel *>("assetPlanIssue");
+            auto after = form->findChild<QComboBox *>("assetAfterCreate");
+            auto apply = form->findChild<QPushButton *>("createAssetApply");
+            QTRY_VERIFY(apply->isEnabled());
+            QCOMPARE(files->topLevelItemCount(), 3);
+            id->setText("nova:t0");
+            QVERIFY(!apply->isEnabled());
+            QTRY_VERIFY(issue->isVisible());
+            QVERIFY(issue->text().contains("textures/block/t0.png"));
+            reuse->click();
+            QCOMPARE(ref->text(), "nova:block/t0");
+            ref->clear();
+            auto browse = form->findChild<QPushButton *>("browseAssetReferences");
+            QVERIFY(browse && browse->isVisible() && browse->isEnabled());
+            browse->click();
+            auto suggestions = ref->completer()->popup();
+            QTRY_VERIFY(suggestions->isVisible());
+            QCOMPARE(suggestions->model()->rowCount(), 3);
+            QCOMPARE(suggestions->currentIndex().data().toString(), "nova:block/t0");
+            QTest::keyClick(suggestions, Qt::Key_Return);
+            QTRY_COMPARE(ref->text(), "nova:block/t0");
+            QTRY_VERIFY(apply->isEnabled());
+            QVERIFY(!size->isVisible());
+            QCOMPARE(files->topLevelItemCount(), 2);
+            const auto source = pack + "/assets/nova/textures/block/t0.png";
+            QVERIFY(QFile::rename(source, source + ".moved"));
+            apply->click();
+            QVERIFY(form->isVisible() && !apply->isEnabled());
+            QVERIFY(issue->text().contains("no longer available"));
+            QVERIFY(!QFileInfo::exists(pack + "/assets/nova/models/block/t0.json"));
+            QVERIFY(QFile::rename(source + ".moved", source));
+            reuse->click();
+            QVERIFY(!browse->isVisible());
+            type->setCurrentText("Basic blockstate");
+            ref->setFocus();
+            QTest::keyClick(ref, Qt::Key_Down, Qt::AltModifier);
+            QTRY_VERIFY(suggestions->isVisible());
+            QCOMPARE(suggestions->model()->rowCount(), 1);
+            QCOMPARE(suggestions->currentIndex().data().toString(), "nova:block/m");
+            QTest::keyClick(suggestions, Qt::Key_Return);
+            QTRY_COMPARE(ref->text(), "nova:block/m");
+            type->setCurrentText("Item set");
+            id->setText("nova:ruby");
+            size->setValue(32);
+            QTRY_VERIFY(apply->isEnabled());
+            QCOMPARE(files->topLevelItemCount(), 3);
+            QCOMPARE(files->topLevelItem(1)->text(1), "assets/nova/items/ruby.json");
+            QVERIFY(form->findChild<QPlainTextEdit *>("assetPlan")->toPlainText().contains("nova:item/ruby"));
+            files->setCurrentItem(files->topLevelItem(2));
+            QVERIFY(!form->findChild<QLabel *>("assetTexturePreview")->pixmap().isNull());
+            after->setCurrentText("Open texture");
+            if (qEnvironmentVariableIsSet("NOVA_AGENT_EVIDENCE"))
+                form->grab().save(qEnvironmentVariable("NOVA_AGENT_EVIDENCE") + "/asset-set.png");
+            apply->click();
+            close.dismiss();
+        });
+        window->findChild<QAction *>("createResourceAsset")->trigger();
+        QVERIFY(QFileInfo::exists(pack + "/assets/nova/items/ruby.json"));
+        QVERIFY(QFileInfo::exists(pack + "/assets/nova/models/item/ruby.json"));
+        QVERIFY(window->activeCanvas());
+        QCOMPARE(window->activeCanvas()->document->path, pack + "/assets/nova/textures/item/ruby.png");
+        QCOMPARE(window->activeCanvas()->document->image.size(), QSize(32, 32));
+    }
+    void linkedSetFromTextureTab() {
+        const auto pack = makePack(temporary.filePath("link-tab"));
+        auto window = open("link-tab.ini", pack);
+        QVERIFY(window);
+        const auto texture = pack + "/assets/nova/textures/block/t2.png";
+        EditorTestAccess::openTexture(*window, texture);
+        auto tabs = window->findChild<QTabWidget *>("editorTabs");
+        auto bar = tabs->tabBar();
+        bool verified = false;
+        QTimer::singleShot(50, window.get(), [&] {
+            auto menu = qobject_cast<QMenu *>(QApplication::activePopupWidget());
+            QVERIFY(menu);
+            auto link = menu->findChild<QAction *>("linkSelectedTexture");
+            if (!link)
+                menu->close();
+            QVERIFY(link);
+            menu->setActiveAction(link);
+            QTimer::singleShot(60, window.get(), [&] {
+                auto form = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+                QVERIFY(form);
+                auto close = qScopeGuard([form] { form->reject(); });
+                QCOMPARE(form->findChild<QComboBox *>("assetType")->currentText(), "Block set");
+                QCOMPARE(form->findChild<QLineEdit *>("assetIdentifier")->text(), "nova:t2");
+                QCOMPARE(form->findChild<QLineEdit *>("assetReference")->text(), "nova:block/t2");
+                QVERIFY(form->findChild<QCheckBox *>("reuseTexture")->isChecked());
+                QTRY_VERIFY(form->findChild<QPushButton *>("createAssetApply")->isEnabled());
+                QCOMPARE(form->findChild<QTreeWidget *>("assetFiles")->topLevelItemCount(), 2);
+                verified = true;
+            });
+            QTest::keyClick(menu, Qt::Key_Return);
+        });
+        emit bar->customContextMenuRequested(bar->tabRect(tabs->currentIndex()).center());
+        QVERIFY(verified);
+        QVERIFY(!QFileInfo::exists(pack + "/assets/nova/blockstates/t2.json"));
+        QCOMPARE(window->activeCanvas()->document->path, texture);
+    }
     void welcomeRestoresEditorLayout() {
         const auto pack = makePack(temporary.filePath("welcome-restore"));
         auto window = open("welcome-restore.ini");
@@ -404,7 +647,48 @@ class Phase3BTests : public QObject {
         for (auto item : tree->findItems("*", Qt::MatchWildcard | Qt::MatchRecursive))
             shown += item->parent() && !item->isHidden();
         QCOMPARE(shown, 1);
-        dialog->close();
+        auto count = dialog->findChild<QLabel *>("shortcutCount");
+        auto empty = dialog->findChild<QLabel *>("shortcutEmpty");
+        QVERIFY(count && empty);
+        QTRY_VERIFY(filter->hasFocus());
+        filter->setText("ctrl shift t");
+        QCOMPARE(count->text(), "1 shortcut");
+        QCOMPARE(tree->currentItem()->text(0), "Reopen Closed Tab");
+        QTest::keyClick(filter, Qt::Key_Return);
+        QTRY_VERIFY(tree->hasFocus());
+        QTest::keyClick(tree, Qt::Key_F, Qt::ControlModifier);
+        QTRY_VERIFY(filter->hasFocus());
+        QCOMPARE(filter->selectedText(), "ctrl shift t");
+        filter->setText("Ctrl + S");
+        QCOMPARE(count->text(), "1 shortcut");
+        QCOMPARE(tree->currentItem()->text(1), "Ctrl+S");
+        filter->setText("Ctrl++");
+        QCOMPARE(count->text(), "1 shortcut");
+        QCOMPARE(tree->currentItem()->text(0), "Zoom In");
+        filter->setText("ctrl f4");
+        QCOMPARE(count->text(), "1 shortcut");
+        QCOMPARE(tree->currentItem()->text(0), "Close Document");
+        filter->setText("file reopen");
+        QCOMPARE(count->text(), "1 shortcut");
+        QCOMPARE(tree->currentItem()->text(0), "Reopen Closed Tab");
+        filter->setText("ctrl shift tab");
+        QCOMPARE(tree->currentItem()->text(0), "Previous document tab");
+        filter->setText("no such command");
+        QCOMPARE(count->text(), "0 shortcuts");
+        QVERIFY(empty->isVisible() && !tree->isVisible());
+        QTest::keyClick(filter, Qt::Key_Return);
+        QVERIFY(dialog->isVisible());
+        QTest::keyClick(filter, Qt::Key_Escape);
+        QVERIFY(filter->text().isEmpty());
+        QVERIFY(tree->isVisible() && !empty->isVisible());
+        const auto evidence = qEnvironmentVariable("NOVA_PHASE3_EVIDENCE_DIR");
+        if (!evidence.isEmpty()) {
+            QApplication::processEvents();
+            QVERIFY(dialog->grab().save(evidence + "/shortcuts.png"));
+        }
+        QPointer<QDialog> guard(dialog);
+        QTest::keyClick(filter, Qt::Key_Escape);
+        QTRY_VERIFY(!guard || !guard->isVisible());
         QVERIFY(window->close());
     }
     void destructiveKeysNeedDocumentFocus() {
@@ -437,6 +721,332 @@ class Phase3BTests : public QObject {
         QCOMPARE(canvas->document->image, pixels);
         Answer discard(QMessageBox::Discard);
         QVERIFY(window->close());
+    }
+    void dragLayer() {
+        const auto pack = makePack(temporary.filePath("reorder"));
+        DocumentSession session;
+        session.setProject(pack);
+        QString error;
+        auto doc = session.open(pack + "/assets/nova/textures/block/t0.png", &error);
+        QVERIFY2(doc, qPrintable(error));
+        LayersPanel panel(&session);
+        panel.setDocument(doc);
+        const auto original = doc->activeLayer();
+        panel.addLayer();
+        panel.addLayer();
+        panel.resize(360, 310);
+        panel.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&panel));
+        auto list = panel.findChild<QListWidget *>("layerList");
+        auto viewport = list->viewport();
+        auto handle = panel.windowHandle();
+        auto gesture = [&](int from, int target, bool escape = false) {
+            const auto start = list->visualItemRect(list->item(from)).center();
+            auto finish = target < 0 ? QPoint(-2, 1) : list->visualItemRect(list->item(target)).center();
+            if (target >= 0)
+                finish.ry() += target < from ? -3 : 3;
+            const auto a = viewport->mapTo(&panel, start);
+            const auto b = viewport->mapTo(&panel, finish);
+            QTest::mousePress(handle, Qt::LeftButton, Qt::NoModifier, a);
+            QTest::mouseMove(handle, (a + b) / 2);
+            QTest::mouseMove(handle, b);
+            if (escape) {
+                QTest::keyClick(list, Qt::Key_Escape);
+                QTest::mouseMove(handle, b + QPoint(2, 0));
+            }
+            QTest::mouseRelease(handle, Qt::LeftButton, Qt::NoModifier, b);
+        };
+        gesture(2, 0, true);
+        QCOMPARE(doc->layers().front().id, original);
+        gesture(2, -1);
+        QCOMPARE(doc->layers().front().id, original);
+        gesture(2, 0);
+        QCOMPARE(doc->layers().back().id, original);
+        QCOMPARE(doc->activeLayer(), original);
+        QCOMPARE(list->currentRow(), 0);
+        gesture(0, 2);
+        QCOMPARE(doc->layers().front().id, original);
+        QCOMPARE(list->currentRow(), 2);
+        QVERIFY(session.dispatch(doc, Command::Undo));
+        QCOMPARE(doc->layers().back().id, original);
+        QVERIFY(session.dispatch(doc, Command::Undo));
+        QCOMPARE(doc->layers().front().id, original);
+        QCOMPARE(list->count(), 3);
+        list->item(1)->setSelected(true);
+        QCOMPARE(list->selectedItems().size(), 2);
+        gesture(2, 0);
+        QCOMPARE(doc->layers().front().id, original);
+    }
+    void layerContextMenuMovesTheClickedLayerAndPreservesSelection() {
+        const auto pack = makePack(temporary.filePath("layer-menu"));
+        auto window = open("layer-menu.ini", pack);
+        auto doc = window->activeCanvas()->document;
+        auto list = window->findChild<QListWidget *>("layerList");
+        auto add = window->findChild<QAction *>("layerAdd");
+        auto toTop = window->findChild<QAction *>("layerToTop");
+        auto toBottom = window->findChild<QAction *>("layerToBottom");
+        auto remove = window->findChild<QAction *>("layerDelete");
+        auto undo = window->findChild<QAction *>("editUndo");
+        QVERIFY(list && add && toTop && toBottom && remove && undo);
+        QVERIFY(!remove->isEnabled() && !toTop->isEnabled() && !toBottom->isEnabled());
+        const auto original = doc->activeLayer();
+        add->trigger();
+        add->trigger();
+        QCOMPARE(list->count(), 3);
+        const auto top = doc->activeLayer();
+        QVERIFY(remove->isEnabled() && !toTop->isEnabled() && toBottom->isEnabled());
+        auto dock = window->findChild<QDockWidget *>("layers");
+        dock->raise();
+        QTRY_VERIFY(list->isVisible());
+        list->scrollToItem(list->item(2));
+        bool menuReady = false;
+        QTimer::singleShot(25, window.get(), [&] {
+            auto menu = window->findChild<QMenu *>("layerContextMenu");
+            if (!menu)
+                return;
+            menuReady = menu->actions().contains(toTop) && toTop->isEnabled() && !toBottom->isEnabled()
+                        && doc->activeLayer() == original;
+            if (menuReady) {
+                menu->setActiveAction(toTop);
+                QTest::keyClick(menu, Qt::Key_Return);
+            }
+            menu->close();
+        });
+        emit list->customContextMenuRequested(list->visualItemRect(list->item(2)).center());
+        QVERIFY(menuReady);
+        QCOMPARE(doc->layers().back().id, original);
+        QCOMPARE(list->currentRow(), 0);
+        undo->trigger();
+        QCOMPARE(doc->layers().front().id, original);
+        QCOMPARE(doc->layers().back().id, top);
+        QCOMPARE(list->currentRow(), 2);
+        toTop->trigger();
+        QCOMPARE(list->currentRow(), 0);
+        list->item(1)->setSelected(true);
+        QCOMPARE(list->selectedItems().size(), 2);
+        toBottom->trigger();
+        QCOMPARE(list->currentRow(), 2);
+        QCOMPARE(doc->layers().front().id, original);
+        QCOMPARE(list->selectedItems().size(), 2);
+        QVERIFY(list->item(0)->isSelected() && list->item(2)->isSelected());
+        window->findChild<QAction *>("saveCommand")->trigger();
+        QVERIFY(window->close());
+    }
+    void coloursWrapAndNavigateWithKeyboard() {
+        const auto pack = makePack(temporary.filePath("colours"));
+        auto window = open("colours.ini", pack);
+        QVERIFY(window && window->activeCanvas());
+        auto dock = EditorTestAccess::dock(*window, "colors");
+        dock->show();
+        dock->raise();
+        auto panel = window->findChild<ColorPanel *>();
+        auto scroll = dock->findChild<QScrollArea *>();
+        QVERIFY(panel && scroll);
+        auto grid = panel->findChild<QListWidget *>("paletteSwatches");
+        auto recent = panel->findChild<QListWidget *>("recentSwatches");
+        QVERIFY(grid && recent);
+        auto &tools = window->tools();
+        for (int i = 0; i < 16; ++i)
+            tools.setForeground(QColor::fromHsv(i * 20, 156, 224).rgba());
+        std::vector<QRgb> colours;
+        for (int i = 0; i < 256; ++i)
+            colours.push_back(QColor::fromHsv(i, 200, 200, i).rgba());
+        QVERIFY(panel->createPalette("Keyboard", colours));
+        QTRY_VERIFY(shown(dock));
+        QTest::qWait(60);
+        const auto evidence = qEnvironmentVariable("NOVA_PHASE3_EVIDENCE_DIR");
+        if (!evidence.isEmpty())
+            QVERIFY(dock->grab().save(evidence + "/colours.png"));
+        QVERIFY(panel->width() <= scroll->viewport()->width());
+        QCOMPARE(recent->count(), 16);
+        const auto lastRecent = recent->visualItemRect(recent->item(15));
+        QVERIFY(recent->viewport()->rect().contains(lastRecent));
+        QTest::mouseClick(recent->viewport(), Qt::RightButton, {}, lastRecent.center());
+        QCOMPARE(tools.background, QColor::fromHsv(0, 156, 224).rgba());
+        QTest::mouseClick(recent->viewport(), Qt::LeftButton, {}, lastRecent.center());
+        QCOMPARE(tools.foreground, tools.background);
+        QCOMPARE(recent->count(), 16);
+        QCOMPARE(recent->item(0)->data(Qt::UserRole).value<QColor>().rgba(), tools.foreground);
+        QCOMPARE(recent->currentRow(), 0);
+        const auto before = tools.foreground;
+        grid->setFocus();
+        QTest::keyClick(grid, Qt::Key_Home);
+        QTest::keyClick(grid, Qt::Key_Right);
+        QCOMPARE(tools.foreground, before);
+        QCOMPARE(grid->currentRow(), 1);
+        if (QGuiApplication::platformName() == "offscreen") {
+            QTest::keyClick(grid, Qt::Key_C, Qt::ControlModifier);
+            QCOMPARE(QGuiApplication::clipboard()->text(), ops::colorName(colours[1]));
+        }
+        QTest::keyClick(grid, Qt::Key_Return);
+        QCOMPARE(tools.foreground, colours[1]);
+        QTest::keyClick(grid, Qt::Key_End);
+        QTest::keyClick(grid, Qt::Key_Return, Qt::ShiftModifier);
+        QCOMPARE(tools.background, colours.back());
+        QCOMPARE(tools.foreground, colours[1]);
+        QVERIFY(scroll->verticalScrollBar()->value() > 0);
+        QVERIFY(grid->viewport()->rect().contains(grid->visualItemRect(grid->currentItem())));
+        QCOMPARE(grid->verticalScrollBar()->maximum(), 0);
+        if (!evidence.isEmpty())
+            QVERIFY(dock->grab().save(evidence + "/colours-end.png"));
+    }
+    void recentColoursCreateAnIndependentPalette() {
+        const auto pack = makePack(temporary.filePath("recent-colours"));
+        auto window = open("recent-colours.ini", pack);
+        QVERIFY(window && window->activeCanvas());
+        auto panel = window->findChild<ColorPanel *>();
+        auto save = panel->findChild<QToolButton *>("saveRecentPalette");
+        QVERIFY(save && save->isHidden());
+        const QRgb first = qRgba(4, 80, 160, 72), second = qRgb(1, 5, 9);
+        window->tools().setForeground(first);
+        window->tools().setForeground(second);
+        window->tools().setForeground(first);
+        QVERIFY(!save->isHidden());
+        auto submit = [&](bool accept) {
+            QTimer::singleShot(0, window.get(), [accept] {
+                auto dialog = qobject_cast<QInputDialog *>(QApplication::activeModalWidget());
+                QVERIFY(dialog);
+                dialog->setTextValue("Rain");
+                if (accept)
+                    dialog->accept();
+                else
+                    dialog->reject();
+            });
+            save->click();
+        };
+        const auto original = panel->activePaletteName();
+        submit(false);
+        QCOMPARE(panel->activePaletteName(), original);
+        submit(true);
+        QCOMPARE(panel->activePaletteName(), "Rain");
+        const std::vector<QRgb> expected{first, second};
+        QCOMPARE(panel->activePalette(), expected);
+        window->tools().setForeground(qRgb(90, 100, 110));
+        QCOMPARE(panel->activePalette(), expected);
+        submit(true);
+        QCOMPARE(panel->activePaletteName(), "Rain 2");
+        PaletteStore loaded(temporary.filePath("recent-colours/palettes.json"));
+        QVERIFY(loaded.load());
+        QVERIFY(loaded.find("Rain") && loaded.find("Rain 2"));
+        QCOMPARE(loaded.find("Rain")->colors, expected);
+        QCOMPARE(loaded.find("Rain 2")->colors.size(), size_t(3));
+        // A second window saves first. A rejected edit leaves the selector, the
+        // palette used for painting and the library on disk unchanged.
+        loaded.find("Rain 2")->colors = {second};
+        QVERIFY(loaded.save());
+        {
+            Answer dismiss(QMessageBox::Ok);
+            QVERIFY(!panel->createPalette("Unsaved", {first}));
+        }
+        QCOMPARE(panel->activePaletteName(), "Rain 2");
+        QCOMPARE(window->tools().palette.size(), size_t(3));
+        QCOMPARE(panel->findChild<QComboBox *>("paletteSelector")->findData("Unsaved"), -1);
+        panel->findChild<QAction *>("reloadPalettes")->trigger();
+        QCOMPARE(panel->activePaletteName(), "Rain 2");
+        QCOMPARE(panel->activePalette(), std::vector<QRgb>{second});
+        QVERIFY(panel->createPalette("Retry", {first}));
+        QVERIFY(loaded.load());
+        QVERIFY(loaded.find("Retry"));
+        QVERIFY(!loaded.find("Unsaved"));
+        QCOMPARE(loaded.find("Rain 2")->colors, std::vector<QRgb>{second});
+        QVERIFY(!window->activeCanvas()->document->modified());
+    }
+    void hexEntryRejectsMistakesAndCopiesAlpha() {
+        const auto pack = makePack(temporary.filePath("hex"));
+        auto window = open("hex.ini", pack);
+        QVERIFY(window && window->activeCanvas());
+        auto dock = EditorTestAccess::dock(*window, "colors");
+        dock->show();
+        dock->raise();
+        auto hex = dock->findChild<QLineEdit *>("colorHex");
+        auto error = dock->findChild<QLabel *>("colourHexError");
+        auto copy = dock->findChild<QPushButton *>("copyForegroundHex");
+        QVERIFY(hex && error && copy);
+        QTRY_VERIFY(shown(dock));
+        hex->setFocus();
+        auto submit = [&](const QString &text) {
+            hex->selectAll();
+            QTest::keyClicks(hex, text);
+            QTest::keyClick(hex, Qt::Key_Return);
+        };
+        submit("80aabbcc");
+        QCOMPARE(hex->text(), "#80AABBCC");
+        QCOMPARE(window->tools().foreground, qRgba(170, 187, 204, 128));
+        submit("#G00F00");
+        QVERIFY(error->isVisible());
+        QCOMPARE(hex->text(), "#80AABBCC");
+        QCOMPARE(window->tools().foreground, qRgba(170, 187, 204, 128));
+        if (QGuiApplication::platformName() == "offscreen") {
+            copy->click();
+            QCOMPARE(QGuiApplication::clipboard()->text(), "#80AABBCC");
+        }
+        submit("abc123");
+        QCOMPARE(hex->text(), "#ABC123");
+        QVERIFY(!error->isVisible());
+        if (QGuiApplication::platformName() == "offscreen") {
+            copy->click();
+            QCOMPARE(QGuiApplication::clipboard()->text(), "#ABC123");
+        }
+        // Leave a pending edit focused as the window is destroyed. A late focus-out
+        // must not commit the colour or rewrite the field after ToolState is gone.
+        hex->setFocus();
+        hex->selectAll();
+        QTest::keyClicks(hex, "112233");
+        QSignalSpy rewritten(hex, &QLineEdit::textChanged);
+        window.reset();
+        QCOMPARE(rewritten.count(), 0);
+    }
+    void historyMarksSavedStepAndKeepsRedo() {
+        const auto pack = makePack(temporary.filePath("history"));
+        auto window = open("history.ini", pack);
+        QVERIFY(window && window->activeCanvas());
+        auto doc = window->activeCanvas()->document;
+        auto dock = EditorTestAccess::dock(*window, "history");
+        dock->show();
+        dock->raise();
+        auto list = dock->findChild<QListWidget *>("historyList");
+        auto saved = dock->findChild<QPushButton *>("historyGoToSaved");
+        auto position = dock->findChild<QLabel *>("historyPosition");
+        QVERIFY(list && saved && position);
+        QTRY_VERIFY(shown(dock));
+        auto marked = [&](int i) { return list->item(i)->data(Qt::AccessibleTextRole).toString().contains("Saved"); };
+        QVERIFY(marked(0));
+        QVERIFY(!saved->isEnabled());
+        auto trigger = [&](const char *name) { window->findChild<QAction *>(name)->trigger(); };
+        trigger("layerAdd");
+        QVERIFY(!doc->savedHistoryCursor());
+        QVERIFY(!saved->isEnabled());
+        trigger("saveCommand");
+        QTRY_VERIFY(!doc->modified());
+        QTRY_VERIFY(marked(1));
+        QVERIFY(!marked(0));
+        trigger("layerAdd");
+        trigger("layerLower");
+        QTRY_COMPARE(position->text(), "Step 3 of 3");
+        QVERIFY(saved->isEnabled());
+        QTest::mouseClick(saved, Qt::LeftButton);
+        QCOMPARE(doc->historyCursor(), 1);
+        QCOMPARE(doc->layers().size(), size_t(2));
+        QVERIFY(!doc->modified());
+        QVERIFY(doc->canRedo());
+        QTRY_COMPARE(list->currentRow(), 1);
+        QVERIFY(!saved->isEnabled());
+        trigger("editRedo");
+        QCOMPARE(doc->layers().size(), size_t(3));
+        QTRY_COMPARE(position->text(), "Step 2 of 3");
+        const auto evidence = qEnvironmentVariable("NOVA_PHASE3_EVIDENCE_DIR");
+        if (!evidence.isEmpty())
+            QVERIFY(dock->grab().save(evidence + "/history.png"));
+        list->setCurrentRow(0);
+        QVERIFY(saved->isEnabled());
+        saved->click();
+        QCOMPARE(doc->historyCursor(), 1);
+        list->setCurrentRow(0);
+        trigger("layerAdd");
+        QTRY_COMPARE(list->count(), 2);
+        QVERIFY(!saved->isEnabled());
+        QVERIFY(!marked(1));
+        QVERIFY(doc->modified());
     }
     void zoomLayerAndActivityCommands() {
         const auto pack = makePack(temporary.filePath("commands"));
@@ -480,6 +1090,124 @@ class Phase3BTests : public QObject {
         QVERIFY(found);
         QVERIFY(activity->text().isEmpty());
         Answer discard(QMessageBox::Discard);
+        QVERIFY(window->close());
+    }
+    void activityShowsFullMessagesAndKeepsSelection() {
+        auto window = open("activity.ini");
+        QVERIFY(window);
+        for (int i = 0; i < 205; ++i)
+            window->statusBar()->showMessage(QString("Saved item %1").arg(i));
+        const QString message = "Failed to open Blocks & Items/assets/nova/textures/block/gold.png\nFile is missing";
+        window->statusBar()->showMessage(message);
+        auto menu = window->findChild<QMenu *>("activityMenu");
+        emit menu->aboutToShow();
+        QVERIFY(menu->actions().size() <= 10);
+        auto item = menu->actions().first();
+        QVERIFY(item->isEnabled());
+        item->trigger();
+        auto dialog = window->findChild<QDialog *>("activityDialog");
+        QVERIFY(dialog && dialog->isVisible());
+        auto list = dialog->findChild<QTreeWidget *>("activityList");
+        auto detail = dialog->findChild<QPlainTextEdit *>("activityDetail");
+        auto filter = dialog->findChild<QLineEdit *>("activityFilter");
+        auto copy = dialog->findChild<QPushButton *>("copyActivityMessage");
+        QCOMPARE(list->topLevelItemCount(), 200);
+        QCOMPARE(detail->toPlainText(), message);
+        QVERIFY(copy->isEnabled());
+        if (QGuiApplication::platformName() == "offscreen") {
+            copy->click();
+            QCOMPARE(QApplication::clipboard()->text(), message);
+        }
+        window->statusBar()->showMessage("A newer message");
+        QCOMPARE(list->topLevelItemCount(), 200);
+        QCOMPARE(detail->toPlainText(), message);
+        const auto evidence = qEnvironmentVariable("NOVA_PHASE3_EVIDENCE_DIR");
+        if (!evidence.isEmpty()) {
+            QApplication::processEvents();
+            QVERIFY(dialog->grab().save(evidence + "/activity.png"));
+        }
+        filter->setText("MISSING gold");
+        QVERIFY(list->topLevelItem(0)->isHidden());
+        QCOMPARE(detail->toPlainText(), message);
+        filter->setText("saved 201");
+        QTest::keyClick(filter, Qt::Key_Return);
+        QVERIFY(dialog->isVisible());
+        QCOMPARE(dialog->focusWidget(), list);
+        QCOMPARE(detail->toPlainText(), "Saved item 201");
+        filter->setText("no matches here");
+        QVERIFY(!copy->isEnabled() && detail->toPlainText().isEmpty());
+        QTRY_VERIFY(dialog->isActiveWindow());
+        QTest::keyClick(filter, Qt::Key_Escape);
+        QVERIFY(dialog->isVisible() && filter->text().isEmpty());
+        QVERIFY(copy->isEnabled() && !detail->toPlainText().isEmpty());
+        window->findChild<QAction *>("activityHistoryCommand")->trigger();
+        QCOMPARE(window->findChildren<QDialog *>("activityDialog").size(), 1);
+        dialog->findChild<QPushButton *>("clearActivity")->click();
+        QVERIFY(filter->text().isEmpty());
+        QCOMPARE(list->topLevelItemCount(), 0);
+        window->statusBar()->showMessage("Back again");
+        QCOMPARE(detail->toPlainText(), "Back again");
+        dialog->close();
+        QVERIFY(window->close());
+    }
+    void preferencesPreviewCancelsAndResetWaitsForApply() {
+        auto window = open("preview.ini", makePack(temporary.filePath("preview-pack")));
+        window->findChild<QAction *>("workspacePreset-model")->trigger();
+        const auto original = ui::current();
+        const auto doc = window->activeCanvas()->document;
+        const auto evidence = qEnvironmentVariable("NOVA_PHASE3_EVIDENCE_DIR");
+        auto action = window->findChild<QAction *>("preferencesCommand");
+        bool inspected = false;
+        QTimer::singleShot(100, window.get(), [&] {
+            auto dialog = window->findChild<QDialog *>("preferencesDialog");
+            QVERIFY(dialog);
+            const auto close = qScopeGuard([dialog] { dialog->reject(); });
+            auto tabs = dialog->findChild<QTabWidget *>("preferencePages");
+            QVERIFY(tabs);
+            QCOMPARE(tabs->count(), 3);
+            QCOMPARE(tabs->currentIndex(), 0);
+            const auto capture = [&](const QString &name) {
+                QTest::qWait(50);
+                if (!evidence.isEmpty())
+                    QVERIFY(dialog->grab().save(evidence + "/preferences-" + name + ".png"));
+            };
+            capture("general");
+            dialog->findChild<QComboBox *>("preferenceTheme")->setCurrentIndex(original.dark ? 1 : 0);
+            dialog->findChild<QComboBox *>("preferenceAccent")->setCurrentIndex(1);
+            QCOMPARE(ui::current().dark, !original.dark);
+            QCOMPARE(ui::current().accent, ui::tokens(!original.dark, "blue").accent);
+            capture("preview");
+            tabs->setCurrentIndex(1);
+            dialog->findChild<QCheckBox *>("preferenceResetWorkspace")->click();
+            QCOMPARE(window->workspacePreset(), "model");
+            capture("editing");
+            tabs->setCurrentIndex(2);
+            auto path = dialog->findChild<QLineEdit *>("preferenceBaselineLocation");
+            QVERIFY(path && path->isReadOnly() && path->toolTip() == path->text());
+            auto size = dialog->findChild<QLabel *>("preferenceBaselineSize");
+            QTRY_VERIFY(size->text().contains("on disk"));
+            if (QGuiApplication::platformName() == "offscreen") {
+                dialog->findChild<QPushButton *>("preferenceCopyCachePath")->click();
+                QCOMPARE(QApplication::clipboard()->text(), path->text());
+            }
+            capture("storage");
+            inspected = true;
+        });
+        action->trigger();
+        QVERIFY(inspected);
+        QCOMPARE(ui::current().dark, original.dark);
+        QCOMPARE(ui::current().accent, original.accent);
+        QCOMPARE(window->workspacePreset(), "model");
+        QCOMPARE(window->activeCanvas()->document, doc);
+        QTimer::singleShot(50, window.get(), [&] {
+            auto dialog = window->findChild<QDialog *>("preferencesDialog");
+            QVERIFY(dialog);
+            dialog->findChild<QCheckBox *>("preferenceResetWorkspace")->setChecked(true);
+            dialog->accept();
+        });
+        action->trigger();
+        QCOMPARE(window->workspacePreset(), "essentials");
+        QCOMPARE(window->activeCanvas()->document, doc);
         QVERIFY(window->close());
     }
     void preferencesApplyAndPersist() {

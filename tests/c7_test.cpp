@@ -410,6 +410,46 @@ class C7Test : public QObject {
             QVERIFY(QFileInfo::exists(root.path() + '/' + out.journal + "/manifest.json"));
         }
     }
+    void linkedResourceSets() {
+        for (const auto type : {mc::AssetType::BlockSet, mc::AssetType::ItemSet}) {
+            QTemporaryDir root;
+            const bool item = type == mc::AssetType::ItemSet;
+            mc::CreationRequest request;
+            request.type = type;
+            request.shape = item ? mc::ModelTemplate::FlatItem : mc::ModelTemplate::Cube;
+            request.id = "nova:gems/ruby";
+            request.textureSize = 24;
+            const auto plan = mc::planCreation(root.path(), request);
+            QVERIFY2(plan.valid(), qPrintable(plan.error));
+            QCOMPARE(plan.files.size(), 3);
+            const QString id = item ? "nova:item/gems/ruby" : "nova:block/gems/ruby";
+            QCOMPARE(plan.files[0].relative, mc::Location::parse(id).asset("models"));
+            QCOMPARE(plan.files[1].relative, mc::Location::parse(request.id).asset(item ? "items" : "blockstates"));
+            QCOMPARE(plan.files[2].relative, mc::Location::parse(id).asset("textures"));
+            QCOMPARE(QImage::fromData(plan.files[2].bytes).size(), QSize(24, 24));
+            const auto model = QJsonDocument::fromJson(plan.files[0].bytes).object();
+            QCOMPARE(model["textures"].toObject()[item ? "layer0" : "all"].toString(), id);
+            const auto association = QJsonDocument::fromJson(plan.files[1].bytes).object();
+            const auto link = item ? association["model"] : association["variants"].toObject()[""];
+            QCOMPARE(link.toObject()["model"].toString(), id);
+            const auto result = mc::executeCreation(plan);
+            QVERIFY(result.complete);
+            QVERIFY(!mc::planCreation(root.path(), request).valid());
+            request.id = "nova:reused";
+            request.texture = id;
+            auto reuse = mc::planCreation(root.path(), request);
+            QVERIFY(reuse.valid());
+            QCOMPARE(reuse.files.size(), 2);
+            QVERIFY(reuse.files.first().bytes.contains(id.toUtf8()));
+            // A conflict after preview prevents any writes, including the model.
+            QVERIFY(write(root.path(), reuse.files.last().relative, "external"));
+            QVERIFY(!mc::executeCreation(reuse).complete);
+            QVERIFY(!QFileInfo::exists(root.path() + '/' + reuse.files.first().relative));
+            QVERIFY(mc::rollbackCreation(root.path(), result.journal));
+            for (const auto &path : result.written)
+                QVERIFY(!QFileInfo::exists(root.path() + '/' + path));
+        }
+    }
     void partialCreationAndRecoveryConflict() {
         QTemporaryDir root;
         mc::CreationRequest r;

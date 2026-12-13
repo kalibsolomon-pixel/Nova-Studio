@@ -3,6 +3,7 @@
 #include "search.h"
 #include "layers.h"
 #include "modelpanel.h"
+#include "shortcutkeys.h"
 #include "theme.h"
 #include "tools.h"
 #include "window.h"
@@ -32,15 +33,19 @@ const QHash<QString, QStringList> &aliases() {
         {"mcpAccess", {"mcp", "ai", "agent", "claude", "codex", "integration", "permissions", "access",
                        "model context protocol", "assistant"}},
         {"acpSession", {"acp", "agent client protocol", "agent session", "opencode", "claude", "codex", "gemini", "antigravity",
-                        "chat", "ai", "assistant"}},
+                        "chat", "ai", "assistant", "agent tasks", "generate pixel art", "create png"}},
         {"commandPaletteCommand", {"search", "find", "commands", "palette"}},
+        {"switchOpenTab", {"tabs", "open files", "documents", "switch"}},
+        {"reopenClosedTab", {"restore tab", "undo close", "recently closed"}},
         {"licensesCommand", {"license", "gpl", "copyright", "legal", "notices", "source code", "third party"}},
         {"preferencesCommand", {"settings", "options", "preferences", "configuration", "appearance"}},
         {"darkThemeCommand", {"appearance", "theme", "dark", "light", "mode"}},
         {"pixelGridCommand", {"grid", "pixels", "view"}},
         {"openProjectCommand", {"open", "folder", "resource pack", "project"}},
-        {"createResourceAsset", {"new", "create", "block", "item", "texture", "model"}},
+        {"createResourceAsset", {"new", "create", "block", "item", "texture", "model", "block set", "item set",
+                                 "blockstate", "item definition", "link texture"}},
         {"relatedAssets", {"references", "used by", "dependencies"}},
+        {"batchProcessorCommand", {"pipeline", "multiple textures", "batch processing", "dry run", "operation stack"}},
         {"workspacePreset-essentials", {"default", "workspace", "layout"}},
         {"workspacePreset-texture", {"paint", "draw", "pixels", "workspace"}},
         {"workspacePreset-animation", {"timeline", "frames", "animate", "workspace"}},
@@ -100,6 +105,32 @@ bool subsequence(const QString &text, const QString &token) {
 
 QStringList searchAliasNames() { return aliases().keys() + panelAliases().keys(); }
 
+QString minecraftIdFor(const QString &path) {
+    const auto kind = path.section('/', 2, 2);
+    if (kind == "textures" || kind == "models" || kind == "items" || kind == "blockstates")
+        return mc::Location::fromAsset(path, kind);
+    return {};
+}
+
+AssetQuery::AssetQuery(const QString &text, const QString &project) : term(text.trimmed()) {
+    if (term.size() > 2 && term.front() == '"' && term.back() == '"')
+        term = term.mid(1, term.size() - 2);
+    if (term.startsWith("file://", Qt::CaseInsensitive) && !QUrl(term).toLocalFile().isEmpty())
+        term = QUrl(term).toLocalFile();
+    term.replace('\\', '/');
+    // Strip only this pack's root. No filesystem lookup is needed, and a path
+    // from another pack cannot resolve to an identically named local file.
+    if (!project.isEmpty() && term.startsWith(project + '/', Qt::CaseInsensitive))
+        term.remove(0, project.size() + 1);
+    if (term.startsWith("./"))
+        term.remove(0, 2);
+    const auto colon = term.indexOf(':');
+    if (colon > 0 && !term.contains(":/") && !term.first(colon).contains(' ')) {
+        prefix = "assets/" + term.first(colon).toLower() + '/';
+        term = term.sliced(colon + 1).trimmed();
+    }
+}
+
 QString searchShortcutText(const QString &text) {
     auto out = text.toLower().simplified();
     out.replace(" + ", "+").replace(' ', '+');
@@ -111,12 +142,19 @@ int searchScore(const SearchEntry &entry, const QString &query) {
     if (q.isEmpty())
         return 0;
     const auto title = entry.title.toLower();
-    const auto shortcut = searchShortcutText(entry.shortcut);
     int total = 0;
     // A typed shortcut ("ctrl+z", "ctrl shift p", "f8") finds its command directly.
-    const auto keys = searchShortcutText(q);
-    if (!shortcut.isEmpty() && (keys == shortcut || (keys.contains('+') && shortcut.split(", ").contains(keys))))
-        total += 150;
+    bool shortcutMatch = false;
+    if (!entry.shortcut.isEmpty()) {
+        const auto keys = searchShortcutText(q);
+        for (const auto &binding : entry.shortcut.split(", ")) {
+            if (searchShortcutText(binding) == keys) {
+                shortcutMatch = true;
+                total += 150;
+                break;
+            }
+        }
+    }
     for (const auto &token : q.split(' ', Qt::SkipEmptyParts)) {
         int best = -1;
         if (title.startsWith(token))
@@ -138,7 +176,7 @@ int searchScore(const SearchEntry &entry, const QString &query) {
             best += 8;
         if (best < 0 && entry.haystack.contains(token))
             best = 10;
-        if (best < 0 && total >= 150 && keys.contains(token))
+        if (best < 0 && shortcutMatch)
             best = 0; // part of a matched shortcut
         if (best < 0 && token.size() >= 3 && subsequence(title, token))
             best = 4;
@@ -153,7 +191,7 @@ int searchScore(const SearchEntry &entry, const QString &query) {
     else if (title.contains(q))
         total += 25;
     if (!entry.unavailable.isEmpty())
-        total -= 12;
+        total = std::max(0, total - 12);
     return total;
 }
 
@@ -173,22 +211,44 @@ void SearchIndex::finish() {
         assetsLower << asset.toLower();
 }
 
-QList<SearchIndex::Result> SearchIndex::query(const QString &text, int limit) const {
+QList<SearchIndex::Result> SearchIndex::query(const QString &text, int limit, Scope scope) const {
     QList<Result> results;
-    const auto q = text.simplified().toLower();
-    for (int i = 0; i < entries.size(); ++i) {
-        const int score = searchScore(entries[i], q);
-        if (score >= 0)
-            results.append({i, {}, score});
+    const AssetQuery assetQuery(text, projectRoot);
+    const auto q = (scope == Scope::Tabs && assetQuery.prefix.isEmpty() ? assetQuery.term : text).simplified().toLower();
+    const bool assetsOnly = scope == Scope::Textures || scope == Scope::Models || scope == Scope::Vanilla;
+    if (scope == Scope::Vanilla && vanillaStart < 0)
+        return results;
+    if (!assetsOnly) {
+        for (int i = 0; i < entries.size(); ++i) {
+            // Open tabs have their own scope. Their files already appear in the mixed results.
+            if ((scope == Scope::Tabs) != (entries[i].category == "Open tab"))
+                continue;
+            const int score = searchScore(entries[i], q);
+            if (score >= 0)
+                results.append({i, {}, score});
+        }
     }
-    // Assets: only once a query is specific enough; file names rank above folders.
-    if (q.size() >= 2 && !assets.isEmpty()) {
-        const auto tokens = q.split(' ', Qt::SkipEmptyParts);
-        // (score, position): only the best 25 are ever shown, so rank bare pairs and build the
-        // results for those. Position breaks ties, which is what a stable sort would keep.
+    // Browsing a specific asset type also works with an empty query. Accept pasted Windows
+    // paths and Minecraft IDs such as "nova:block/ruby_ore" without touching the disk.
+    if ((assetsOnly || (scope == Scope::Everything && q.size() >= 2)) && !assets.isEmpty()) {
+        const auto term = assetQuery.term.simplified().toLower();
+        const auto tokens = term.split(' ', Qt::SkipEmptyParts);
+        const auto suffix = '/' + term;
+        // Rank before limiting so a precise match can never be crowded out by variants.
+        const auto cap = assetsOnly ? (limit < 0 ? assets.size() : limit) : 25;
         std::vector<std::pair<int, qsizetype>> found;
-        for (qsizetype i = 0; i < assetsLower.size(); ++i) {
+        for (qsizetype i = scope == Scope::Vanilla ? vanillaStart : 0; i < assetsLower.size(); ++i) {
             const auto &path = assetsLower[i];
+            if ((scope == Scope::Textures && !path.endsWith(QStringLiteral(".png"))) ||
+                (scope == Scope::Models && !path.endsWith(QStringLiteral(".json"))) ||
+                (!assetQuery.prefix.isEmpty() && !path.startsWith(assetQuery.prefix)))
+                continue;
+            if (tokens.isEmpty()) {
+                if (found.size() >= size_t(cap))
+                    break;
+                found.emplace_back(0, i);
+                continue;
+            }
             bool all = true;
             for (const auto &token : tokens)
                 if (!path.contains(token)) {
@@ -197,17 +257,30 @@ QList<SearchIndex::Result> SearchIndex::query(const QString &text, int limit) co
                 }
             if (!all)
                 continue;
-            const QStringView name = QStringView(path).mid(path.lastIndexOf('/') + 1);
-            const int score = name.startsWith(q) ? 30 : name.contains(q) ? 20 : name.contains(tokens.first()) ? 14 : 8;
+            const QStringView name = QStringView(path).sliced(path.lastIndexOf('/') + 1);
+            const auto dot = path.lastIndexOf('.');
+            const auto stemPath = QStringView(path).first(dot < 0 ? path.size() : dot);
+            const int score = path == term || name == term || path.endsWith(suffix) ? 120
+                            : stemPath.endsWith(suffix) ? 80
+                            : name.startsWith(term) ? 30 : name.contains(term) ? 20
+                            : name.contains(tokens.first()) ? 14 : 8;
             found.emplace_back(score, i);
         }
         const auto better = [](const auto &a, const auto &b) {
             return a.first != b.first ? a.first > b.first : a.second < b.second;
         };
-        const auto top = std::min<size_t>(found.size(), 25);
-        std::partial_sort(found.begin(), found.begin() + std::ptrdiff_t(top), found.end(), better);
-        for (size_t i = 0; i < top; ++i)
-            results.append({-1, assets[found[i].second], found[i].first});
+        const auto top = std::min<size_t>(found.size(), cap);
+        if (top != found.size())
+            std::partial_sort(found.begin(), found.begin() + std::ptrdiff_t(top), found.end(), better);
+        else if (!tokens.isEmpty())
+            std::sort(found.begin(), found.end(), better);
+        results.reserve(results.size() + qsizetype(top));
+        for (size_t i = 0; i < top; ++i) {
+            const auto [score, at] = found[i];
+            results.append({-1, assets[at], score, vanillaStart >= 0 && at >= vanillaStart});
+        }
+        if (assetsOnly)
+            return results;
     }
     std::stable_sort(results.begin(), results.end(), [this](const Result &a, const Result &b) {
         if (a.score != b.score)
@@ -223,11 +296,18 @@ namespace {
 // Name on the left; the category labels the first row of each run of one category,
 // and the shortcut sits in a fixed right column as keycaps. Selection is an inset
 // rounded highlight.
-enum SearchRole { RightText = Qt::UserRole + 1, Unavailable, Category, Shortcut };
+enum SearchRole { RightText = Qt::UserRole + 1, Unavailable, Category, Shortcut, AssetFolder, AssetCount, PreviewPath };
 // Keep complete result rows above the footer; scrolling still brings each result into view.
 class SearchDelegate : public QStyledItemDelegate {
+    QPointer<AssetModel> previews;
+    QHash<QString, std::weak_ptr<Document>> openTextures;
+
   public:
-    using QStyledItemDelegate::QStyledItemDelegate;
+    SearchDelegate(const SearchIndex &search, QListWidget *list)
+        : QStyledItemDelegate(list), previews(search.previews), openTextures(search.openTextures) {
+        if (previews)
+            connect(previews, &AssetModel::assetIconReady, list->viewport(), qOverload<>(&QWidget::update));
+    }
     void paint(QPainter *p, const QStyleOptionViewItem &option, const QModelIndex &index) const override {
         const auto list = qobject_cast<const QListWidget *>(parent());
         if (list && option.rect.bottom() >= list->viewport()->height())
@@ -253,8 +333,11 @@ class SearchDelegate : public QStyledItemDelegate {
             }
             p->setFont(ui::font(ui::Type::Caption));
             p->setPen(t.muted);
+            auto heading = groupTitle(category).toUpper();
+            if (index.data(AssetCount).isValid())
+                heading += "  ·  " + QLocale().toString(index.data(AssetCount).toInt());
             p->drawText(band.adjusted(ui::SpaceL + ui::SpaceS, 0, 0, -ui::SpaceXS), Qt::AlignLeft | Qt::AlignBottom,
-                        groupTitle(category).toUpper());
+                        heading);
             itemRect.setTop(band.bottom() + 1);
         }
         const QRectF row = QRectF(itemRect).adjusted(ui::SpaceXS, 1, -ui::SpaceXS, -1);
@@ -270,26 +353,15 @@ class SearchDelegate : public QStyledItemDelegate {
         }
         const QColor ink = unavailable ? t.disabled : selected ? t.selectionText : t.text;
         const QColor quiet = selected ? t.selectionText : t.muted;
-        // Keycaps, right to left.
+        // Reserve space for the primary shortcut on the right.
         QFont capFont = opt.font;
         capFont.setPointSizeF(ui::TypeCaption);
         const QFontMetrics capMetrics(capFont);
         qreal right = row.right() - ui::SpaceL;
         if (!shortcut.isEmpty()) {
-            p->setFont(capFont);
-            const auto first = shortcut.split(", ").first(); // the primary binding
-            const auto keys = first.split('+');
-            for (int i = keys.size() - 1; i >= 0; --i) {
-                const auto key = keys[i];
-                const qreal w = std::max<qreal>(capMetrics.horizontalAdvance(key) + 10, 20);
-                const QRectF cap(right - w, row.center().y() - 10, w, 20);
-                p->setPen(QPen(t.borderStrong, 1));
-                p->setBrush(t.surface);
-                p->drawRoundedRect(cap.adjusted(0.5, 0.5, -0.5, -0.5), ui::RadiusS, ui::RadiusS);
-                p->setPen(unavailable ? t.disabled : t.muted);
-                p->drawText(cap, Qt::AlignCenter, key);
-                right = cap.left() - 3;
-            }
+            const ui::ShortcutKeys keys({shortcut.section(", ", 0, 0)}, opt.font);
+            right -= keys.width();
+            keys.draw(p, {right, row.center().y()}, unavailable ? t.disabled : t.muted);
             right -= ui::SpaceM;
         }
         if (unavailable) {
@@ -300,17 +372,56 @@ class SearchDelegate : public QStyledItemDelegate {
             p->drawText(QRectF(right - w, row.top(), w, row.height()), Qt::AlignVCenter | Qt::AlignRight, label);
             right -= w + ui::SpaceL;
         }
+        qreal left = row.left() + ui::SpaceL + 2;
+        const auto path = index.data(PreviewPath).toString();
+        if (previews && !path.isEmpty()) {
+            // Painting the visible rows requests thumbnails, never ranking or paging.
+            const int side = std::min(22, int(row.height()) - ui::SpaceS);
+            const QRect box(qRound(left), qRound(row.center().y() - side * 0.5), side, side);
+            p->save();
+            p->setRenderHint(QPainter::Antialiasing, false);
+            p->setRenderHint(QPainter::SmoothPixmapTransform, false);
+            if (path.endsWith(".png", Qt::CaseInsensitive)) {
+                p->fillRect(box, t.checkerDark);
+                const int half = side / 2;
+                p->fillRect(box.adjusted(0, 0, -half, -half), t.checkerLight);
+                p->fillRect(box.adjusted(side - half, side - half, 0, 0), t.checkerLight);
+            }
+            if (const auto doc = openTextures.value(path).lock()) {
+                // Use the current composite, including unsaved pixels. The
+                // search dialog never owns a document or copies its full image.
+                const auto size = doc->image.size().scaled(box.size(), Qt::KeepAspectRatio).expandedTo({1, 1});
+                QRect target(QPoint(), size);
+                target.moveCenter(box.center());
+                p->drawImage(target, doc->image);
+            } else {
+                const auto image = previews->assetIcon(path).pixmap(64, 64);
+                p->drawPixmap(box, image);
+            }
+            p->restore();
+            left += side + ui::SpaceL;
+        }
+        const auto folder = index.data(AssetFolder).toString();
+        if (!folder.isEmpty()) {
+            const int width = std::max(0, int(right - left) - ui::Space2XL);
+            const int available = width - std::min(opt.fontMetrics.horizontalAdvance(opt.text), width * 3 / 5);
+            const auto label = capMetrics.elidedText(folder, Qt::ElideMiddle, available);
+            const int w = capMetrics.horizontalAdvance(label);
+            p->setFont(capFont);
+            p->setPen(quiet);
+            p->drawText(QRectF(right - w, row.top(), w, row.height()), Qt::AlignRight | Qt::AlignVCenter, label);
+            right -= w + ui::Space2XL;
+        }
         p->setFont(opt.font);
         p->setPen(ink);
-        const QRectF textRect(row.left() + ui::SpaceL + 2, row.top(), right - row.left() - ui::SpaceL - 2, row.height());
+        const QRectF textRect(left, row.top(), right - left, row.height());
         p->drawText(textRect, Qt::AlignLeft | Qt::AlignVCenter,
                     opt.fontMetrics.elidedText(opt.text, Qt::ElideRight, int(textRect.width())));
         p->restore();
     }
     QSize sizeHint(const QStyleOptionViewItem &option, const QModelIndex &index) const override {
-        auto size = QStyledItemDelegate::sizeHint(option, index);
         // Compact rows: about ten results show before the list scrolls.
-        return {size.width(), option.fontMetrics.height() + 2 * ui::SpaceM + 2 +
+        return {0, option.fontMetrics.height() + 2 * ui::SpaceM + 2 +
                                   headerHeight(index, option.fontMetrics)};
     }
 
@@ -328,7 +439,8 @@ class SearchDelegate : public QStyledItemDelegate {
 };
 } // namespace
 
-SearchDialog::SearchDialog(SearchIndex searchIndex, QWidget *parent) : QDialog(parent), index(std::move(searchIndex)) {
+SearchDialog::SearchDialog(SearchIndex searchIndex, QWidget *parent, SearchIndex::Scope initial)
+    : QDialog(parent), index(std::move(searchIndex)) {
     // Object names kept from the Phase 2-C3 command palette.
     setObjectName("commandPalette");
     setWindowTitle("Search");
@@ -339,14 +451,22 @@ SearchDialog::SearchDialog(SearchIndex searchIndex, QWidget *parent) : QDialog(p
     query->addAction(ui::lineIcon("search"), QLineEdit::LeadingPosition);
     query->setMinimumHeight(34);
     query->setObjectName("commandQuery");
-    query->setPlaceholderText("Search commands, tools, settings, workspaces and assets");
     query->setAccessibleName("Search Nova Studio");
     query->setClearButtonEnabled(true);
+    scope = new QComboBox;
+    scope->setObjectName("searchScope");
+    scope->setAccessibleName("Search in");
+    scope->setToolTip("Search in (Ctrl+Tab to switch)");
+    scope->addItems({"Everything", "Actions", "Textures", "Models", "Open tabs"});
+    if (this->index.vanillaStart >= 0)
+        scope->addItem("Vanilla textures");
+    scope->setCurrentIndex(int(initial));
+    scope->setMinimumHeight(query->minimumHeight());
     list = new QListWidget;
     list->setObjectName("commandList");
     list->setAccessibleName("Search results");
     list->setUniformItemSizes(false); // the first row of each group carries its heading
-    list->setItemDelegate(new SearchDelegate(list));
+    list->setItemDelegate(new SearchDelegate(this->index, list));
     list->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     ui::addScrollFade(list); // the shared edge shadow; it never dims the last row into looking unavailable
     list->setMouseTracking(true); // hover highlight
@@ -357,7 +477,11 @@ SearchDialog::SearchDialog(SearchIndex searchIndex, QWidget *parent) : QDialog(p
     detail->setWordWrap(true);
     detail->setProperty("role", "hint");
     detail->setMinimumHeight(detail->fontMetrics().lineSpacing() * 2);
-    layout->addWidget(query);
+    auto input = new QHBoxLayout;
+    input->setSpacing(ui::SpaceM);
+    input->addWidget(query, 1);
+    input->addWidget(scope);
+    layout->addLayout(input);
     layout->addWidget(list, 1);
     auto footer = new QHBoxLayout;
     footer->addWidget(detail, 1);
@@ -366,20 +490,38 @@ SearchDialog::SearchDialog(SearchIndex searchIndex, QWidget *parent) : QDialog(p
     auto hints = new QHBoxLayout(keys);
     hints->setContentsMargins(0, 0, 0, 0);
     hints->setSpacing(ui::SpaceL);
-    for (const auto &pair : {std::pair{"↑↓", "move"}, {"Enter", "run"}, {"Esc", "close"}}) {
-        auto cap = new QLabel(pair.first);
+    auto addKey = [hints](const QString &key, const QString &label) {
+        auto cap = new QLabel(key);
         cap->setProperty("role", "keycap");
         cap->setFont(ui::font(ui::Type::Caption));
         hints->addWidget(cap);
-        hints->addWidget(ui::hint(pair.second));
+        auto hint = ui::hint(label);
+        hints->addWidget(hint);
         hints->addSpacing(ui::SpaceL);
-    }
+        return hint;
+    };
+    addKey("↑↓", "move");
+    enterHint = addKey("Enter", "run");
+    enterHint->setObjectName("searchEnterHint");
+    addKey("Esc", "close");
     footer->addWidget(keys, 0, Qt::AlignVCenter);
     layout->addLayout(footer);
     connect(query, &QLineEdit::textChanged, this, [this] { filter(); });
+    connect(scope, &QComboBox::currentIndexChanged, this, [this] { filter(); });
+    connect(scope, &QComboBox::activated, this, [this] { query->setFocus(); });
+    auto cycle = new QShortcut(QKeySequence("Ctrl+Tab"), this);
+    connect(cycle, &QShortcut::activated, this, [this] {
+        scope->setCurrentIndex((scope->currentIndex() + 1) % scope->count());
+        query->setFocus();
+    });
     connect(query, &QLineEdit::returnPressed, this, [this] { activateCurrent(); });
     connect(list, &QListWidget::itemActivated, this, [this] { activateCurrent(); });
     connect(list, &QListWidget::currentRowChanged, this, [this] { showDetail(); });
+    auto bar = list->verticalScrollBar();
+    connect(bar, &QScrollBar::valueChanged, this, [this, bar](int value) {
+        if (value > 0 && value >= bar->maximum() - 8 && list->count() < results.size())
+            appendResults();
+    }, Qt::QueuedConnection);
     query->installEventFilter(this);
     list->installEventFilter(this);
     query->setFocus(Qt::OtherFocusReason);
@@ -389,26 +531,57 @@ SearchDialog::SearchDialog(SearchIndex searchIndex, QWidget *parent) : QDialog(p
 }
 
 void SearchDialog::filter() {
-    results = index.query(query->text());
+    const auto selected = SearchIndex::Scope(scope->currentIndex());
+    query->setPlaceholderText(selected == SearchIndex::Scope::Everything ? "Search commands, tools, settings and assets"
+                              : selected == SearchIndex::Scope::Actions ? "Search commands, tools, settings and panels"
+                              : selected == SearchIndex::Scope::Tabs ? "Find an open tab by name or folder"
+                                                                        : "Search by name, path or namespace:id");
+    // Keep mixed results concise. Within a scope every match is reachable, while
+    // only the first page of list items is built on each keystroke.
+    results = index.query(query->text(), selected == SearchIndex::Scope::Everything ? 60 : -1, selected);
     const QSignalBlocker block(list);
     list->clear();
+    appendResults();
+    if (results.isEmpty()) {
+        auto item = new QListWidgetItem(!query->text().trimmed().isEmpty()
+                                            ? QString("No results for “%1”").arg(query->text().trimmed())
+                                            : selected == SearchIndex::Scope::Tabs ? "No open tabs"
+                                            : "No " + scope->currentText().toLower() + " in this pack");
+        item->setFlags(Qt::NoItemFlags);
+        list->addItem(item);
+    }
+    list->setCurrentRow(results.isEmpty() ? -1 : 0);
+    showDetail();
+}
+
+void SearchDialog::appendResults() {
+    const int end = std::min(list->count() + 60, int(results.size()));
     static const QRegularExpression nonEmpty(".");
-    for (const auto &result : std::as_const(results)) {
+    for (int row = list->count(); row < end; ++row) {
+        const auto &result = results.at(row);
         auto item = new QListWidgetItem;
         QString title, right, accessible;
+        QString assetPath;
         bool unavailable = false;
         if (result.entry >= 0) {
             const auto &entry = index.entries[result.entry];
-            title = entry.title + (entry.current ? "  (current)" : "");
+            title = entry.title + (entry.unsaved ? "  ●" : "") + (entry.current ? "  (current)" : "");
             unavailable = !entry.unavailable.isEmpty();
             right = (unavailable ? "Unavailable · " : "") + entry.category +
                     (entry.shortcut.isEmpty() ? QString{} : "    " + entry.shortcut);
             accessible = QStringList{title, entry.category, entry.shortcut, unavailable ? "unavailable" : ""}
                              .filter(nonEmpty).join(", ");
+            if (entry.category == "Open tab") {
+                assetPath = entry.location;
+                accessible += ", " + entry.location;
+                if (entry.unsaved)
+                    accessible += ", unsaved changes";
+            }
         } else {
             title = QFileInfo(result.asset).fileName();
-            right = "Asset";
-            accessible = result.asset + ", asset";
+            right = result.vanilla ? "Vanilla texture" : "Asset";
+            accessible = result.asset + ", " + right.toLower();
+            assetPath = result.asset;
         }
         item->setText(title);
         item->setData(RightText, right);
@@ -417,32 +590,45 @@ void SearchDialog::filter() {
             item->setData(Category, index.entries[result.entry].category);
             item->setData(Shortcut, index.entries[result.entry].shortcut);
         } else {
-            item->setData(Category, right);
+            const bool scoped = scope->currentIndex() != 0;
+            item->setData(Category, scoped ? scope->currentText() : right);
+        }
+        if (!assetPath.isEmpty()) {
+            item->setData(PreviewPath, assetPath);
+            if (scope->currentIndex() && !row)
+                item->setData(AssetCount, int(results.size()));
+            auto folder = QFileInfo(assetPath).path();
+            if (folder.startsWith("assets/"))
+                folder.remove(0, 7);
+            if (result.vanilla && scope->currentIndex() != int(SearchIndex::Scope::Vanilla))
+                folder.prepend("Vanilla · ");
+            item->setData(AssetFolder, folder);
+            item->setToolTip(assetPath);
         }
         item->setData(Qt::AccessibleTextRole, accessible);
         list->addItem(item);
     }
-    if (results.isEmpty()) {
-        auto item = new QListWidgetItem(QString("No results for “%1”").arg(query->text().trimmed()));
-        item->setFlags(Qt::NoItemFlags);
-        list->addItem(item);
-    }
-    list->setCurrentRow(results.isEmpty() ? -1 : 0);
-    showDetail();
 }
 
 void SearchDialog::showDetail() {
     const auto row = list->currentRow();
+    enterHint->setEnabled(false);
     if (row < 0 || row >= results.size()) {
-        detail->setText(query->text().trimmed().isEmpty() ? "Type to search. Enter runs the selected result." : "");
+        detail->setText(scope->currentIndex() == 0 ? "Try a shorter name or a different keyword."
+                                                   : "Choose Everything to search all categories.");
         return;
     }
     const auto &result = results[row];
     if (result.entry < 0) {
-        detail->setText("Asset · " + result.asset);
+        enterHint->setText("open");
+        enterHint->setEnabled(true);
+        detail->setText(result.vanilla ? "Vanilla · " + result.asset + "\nSave to add your version to the pack."
+                                       : "Asset · " + result.asset);
         return;
     }
     const auto &entry = index.entries[result.entry];
+    enterHint->setText(entry.category == "Open tab" ? "switch" : "run");
+    enterHint->setEnabled(entry.unavailable.isEmpty());
     QStringList parts{entry.category + (entry.location.isEmpty() ? QString{} : " · " + entry.location)};
     if (!entry.description.isEmpty() && entry.description != entry.title)
         parts << entry.description;
@@ -482,17 +668,23 @@ bool SearchDialog::eventFilter(QObject *object, QEvent *event) {
         if (key == Qt::Key_Down || key == Qt::Key_Up || key == Qt::Key_PageDown || key == Qt::Key_PageUp) {
             const int step = key == Qt::Key_PageDown || key == Qt::Key_PageUp ? 8 : 1;
             const int direction = key == Qt::Key_Down || key == Qt::Key_PageDown ? 1 : -1;
-            if (!results.isEmpty())
-                list->setCurrentRow(std::clamp(list->currentRow() + direction * step, 0, int(results.size()) - 1));
+            if (!results.isEmpty()) {
+                const int row = std::clamp(list->currentRow() + direction * step, 0, int(results.size()) - 1);
+                if (row >= list->count())
+                    appendResults();
+                list->setCurrentRow(row);
+            }
             return true;
         }
     }
     // Typing while the list has focus continues the query.
     if (object == list && event->type() == QEvent::KeyPress) {
         const auto key = static_cast<QKeyEvent *>(event);
-        if (!key->text().isEmpty() && key->text().at(0).isPrint() && !(key->modifiers() & Qt::ControlModifier)) {
+        if (key->key() == Qt::Key_Backspace || key->matches(QKeySequence::Paste) ||
+            key->matches(QKeySequence::SelectAll) ||
+            (!key->text().isEmpty() && key->text().at(0).isPrint() && !(key->modifiers() & Qt::ControlModifier))) {
             query->setFocus();
-            query->insert(key->text());
+            QApplication::sendEvent(query, key);
             return true;
         }
     }
@@ -503,6 +695,8 @@ bool SearchDialog::eventFilter(QObject *object, QEvent *event) {
 SearchIndex Window::searchIndex() {
     updateBaselineActions(); // Vanilla Baseline commands report their current availability
     SearchIndex index;
+    index.projectRoot = project;
+    index.previews = model;
     QSet<QAction *> seen;
     const auto palette = findChild<QAction *>("commandPaletteCommand");
     if (palette)
@@ -518,6 +712,20 @@ SearchIndex Window::searchIndex() {
         if (action->isEnabled() && menusEnabled)
             return {};
         const auto name = action->objectName();
+        if (name == "manageRecentPacks")
+            return "No recent packs yet.";
+        if (name == "reopenClosedTab")
+            return "No recently closed tabs in this workspace.";
+        if (name == "closeDocumentCommand")
+            return "Open a texture or model first.";
+        if (current() && (name == "layerRaise" || name == "layerToTop"))
+            return "This layer is already at the top.";
+        if (current() && (name == "layerLower" || name == "layerToBottom"))
+            return "This layer is already at the bottom.";
+        if (current() && name == "layerDelete")
+            return "Keep at least one layer in the texture.";
+        if (current() && (name == "layerAdd" || name == "layerDuplicate"))
+            return QString("This texture has reached the limit of %1 layers.").arg(Document::LayerLimit);
         if (name == "editUndo")
             return "Nothing to undo in the current document.";
         if (name == "editRedo")
@@ -623,7 +831,7 @@ SearchIndex Window::searchIndex() {
     };
     setting("Theme", "Appearance", "preferenceTheme", {"appearance", "dark", "light", "colour", "mode"});
     setting("Accent colour", "Appearance", "preferenceAccent", {"appearance", "accent", "color", "colour", "violet", "blue"});
-    setting("Usage tips in the Inspector", "Appearance", "preferenceTips", {"appearance", "tips", "hints", "help"});
+    setting("Usage tips in the Inspector", "Editing", "preferenceTips", {"appearance", "tips", "hints", "help"});
     setting("Pixel grid at high zoom", "Editing", "preferencePixelGrid", {"editor", "grid", "pixels"});
     setting("Undo history per document", "Editing", "preferenceHistory", {"editor", "undo", "history", "memory"});
     setting("Reopen the last project at startup", "Startup", "preferenceReopen", {"startup", "restore", "session", "recent"});
@@ -671,28 +879,71 @@ SearchIndex Window::searchIndex() {
     setup.activate = [this] { showMcpAccess(1); };
     index.entries << setup;
 
-    // Assets from the in-memory index: textures and models that open in Nova.
-    // The filtered and lower-cased list only changes when the collection is replaced.
-    if (!searchAssetsBuilt || searchAssetsSerial != collectionSerial) {
+    // Switch directly to the existing page, including unsaved and baseline documents
+    // that have no on-disk asset. A background close must not redirect to a different tab.
+    for (int i = 0; i < tabs->count(); ++i) {
+        QPointer<QWidget> page = tabs->widget(i);
+        const auto path = tabPath(page);
+        if (path.isEmpty())
+            continue;
+        SearchEntry entry;
+        entry.category = "Open tab";
+        entry.location = project.isEmpty() ? path : QDir(project).relativeFilePath(path);
+        if (auto canvas = dynamic_cast<Canvas *>(page.data()))
+            index.openTextures.insert(entry.location, canvas->document);
+        if (const auto id = minecraftIdFor(entry.location); !id.isEmpty())
+            entry.keywords << id;
+        entry.title = QFileInfo(path).fileName();
+        entry.current = page == tabs->currentWidget();
+        entry.unsaved = tabDirty(page);
+        if (entry.unsaved)
+            entry.description = "Unsaved changes";
+        entry.activate = [this, page] {
+            if (page && tabs->indexOf(page) >= 0)
+                tabs->setCurrentWidget(page);
+        };
+        index.entries << entry;
+    }
+
+    // Use the same merged index as Assets. Overrides appear once, and equally
+    // ranked project files precede textures from the vanilla baseline.
+    if (searchGeneration != model->indexGeneration()) {
         searchAssets.clear();
         searchAssetsLower.clear();
-        for (const auto &file : std::as_const(collection.files))
-            if (file.endsWith(".png") || (file.endsWith(".json") && file.contains("/models/"))) {
+        QStringList vanilla;
+        for (const auto &file : model->files()) {
+            if (!file.endsWith(".png") && !(file.endsWith(".json") && file.contains("/models/")))
+                continue;
+            if (baseline.index && model->origin(file) == AssetModel::BaselineRow) {
+                if (file.endsWith(".png"))
+                    vanilla << file;
+            } else
                 searchAssets << file;
-                searchAssetsLower << file.toLower();
-            }
-        searchAssetsSerial = collectionSerial;
-        searchAssetsBuilt = true;
+        }
+        searchVanillaStart = vanilla.isEmpty() ? -1 : searchAssets.size();
+        searchAssets.append(vanilla);
+        searchAssetsLower.reserve(searchAssets.size());
+        for (const auto &file : std::as_const(searchAssets))
+            searchAssetsLower << file.toLower();
+        searchGeneration = model->indexGeneration();
     }
     index.assets = searchAssets;
     index.assetsLower = searchAssetsLower;
-    index.openAsset = [this](const QString &asset) { openRelatedAsset(asset); };
+    index.vanillaStart = searchVanillaStart;
+    index.openAsset = [this, root = project](const QString &asset) {
+        if (project != root || !model->hasFile(asset))
+            return;
+        if (model->origin(asset) == AssetModel::BaselineRow && asset.endsWith(".png"))
+            openTexture(project + '/' + asset);
+        else
+            openRelatedAsset(asset);
+    };
     index.finish();
     return index;
 }
 
-void Window::commandPalette() {
-    SearchDialog dialog(searchIndex(), this);
+void Window::commandPalette(bool openTabs) {
+    SearchDialog dialog(searchIndex(), this, openTabs ? SearchIndex::Scope::Tabs : SearchIndex::Scope::Everything);
     if (dialog.exec() == QDialog::Accepted && dialog.chosen)
         dialog.chosen();
 }

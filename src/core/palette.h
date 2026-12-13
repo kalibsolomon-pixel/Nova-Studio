@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
+#include "revision.h"
 #include <QRgb>
 #include <QString>
 #include <QStringList>
@@ -30,13 +31,14 @@ const std::vector<Palette> &builtInPalettes();
 // Versioned JSON persistence: {"schema":1,"palettes":[{"name":..,"colors":["#AARRGGBB",..]}]}.
 class PaletteStore {
     QString file;
+    Revision loadedRevision;
 
   public:
     std::vector<Palette> palettes; // user palettes only
     explicit PaletteStore(QString path = {}) : file(std::move(path)) {}
     QString path() const { return file; }
     bool load(QString *error = nullptr);
-    bool save(QString *error = nullptr) const;
+    bool save(QString *error = nullptr);
     std::vector<Palette> all() const; // built-ins followed by user palettes
     Palette *find(const QString &name);
     QString uniqueName(const QString &base) const;

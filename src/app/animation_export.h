@@ -7,8 +7,10 @@ enum class PairAction { Retry, Rollback };
 struct PairStatus {
     QString journal, png, state, error;
     bool valid = false, complete = false;
+    Revision beforePng, beforeMeta, afterPng, afterMeta;
 };
 using PairWriter = std::function<bool(const QString &, const QByteArray &, const Revision &, QString *)>;
+bool validAnimationDestination(const QString &png);
 // Each replacement is atomic. The pair is journaled and recoverable, NOT atomic.
 QString stageAnimationPair(const QString &png, const QByteArray &pixels, const QByteArray &metadata,
                            const Revision &expectedPng, const Revision &expectedMetadata,

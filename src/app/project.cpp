@@ -246,6 +246,17 @@ bool Project::exportMinecraft(const QString &source, const QString &destination,
     stage.setAutoRemove(false);
     return true;
 }
+QString Project::validateCreationFields(const QString &destination, const QString &name, const QString &ns) {
+    static const QRegularExpression namespaceRule("^[a-z0-9_.-]+$");
+    if (name.trimmed().isEmpty())
+        return "Enter a project name.";
+    if (destination.trimmed().isEmpty() || !validProjectPathComponent(QFileInfo(QDir::cleanPath(destination)).fileName()))
+        return "Choose a valid new folder. Its name can differ from the project name.";
+    if (!namespaceRule.match(ns).hasMatch() || !validProjectPathComponent(ns))
+        return "Use a valid namespace with lowercase letters, digits, underscores, hyphens or dots.";
+    return {};
+}
+
 bool Project::create(const QString &destination, const QString &name, const GameVersion &version,
                      const QString &description, const QString &ns, const QString &icon,
                      bool folders, QString *error, const BaselineRef *baseline) {
@@ -254,13 +265,14 @@ bool Project::create(const QString &destination, const QString &name, const Game
             *error = message;
         return false;
     };
-    QRegularExpression namespaceRule("^[a-z0-9_.-]+$");
-    if (name.trimmed().isEmpty() || !namespaceRule.match(ns).hasMatch() || ns == "." || ns == "..")
-        return fail("Enter a project name and a lowercase Minecraft namespace (a-z, 0-9, _, -, .)");
+    const auto issue = validateCreationFields(destination, name, ns);
+    if (!issue.isEmpty())
+        return fail(issue);
     QDir parent(QFileInfo(destination).absolutePath());
-    if (!parent.exists() || QFileInfo::exists(destination))
-        return fail("Choose a new destination folder inside an existing directory; existing "
-                    "folders are preserved");
+    if (!parent.exists())
+        return fail("Choose an existing parent directory for the new pack.");
+    if (QFileInfo::exists(destination))
+        return fail("That folder already exists. Choose a new folder name or open the existing pack.");
     if (baseline) {
         QString issue;
         if (!BaselineRef::parse(baseline->json(), &issue))

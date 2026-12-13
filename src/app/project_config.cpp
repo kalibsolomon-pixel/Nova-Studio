@@ -21,8 +21,9 @@ bool hex(const QString &text, int length) {
     static const QRegularExpression rule("^[0-9a-f]+$");
     return text.size() == length && rule.match(text).hasMatch();
 }
+} // namespace
 // One Windows-safe path component (no traversal, reserved characters or device names).
-bool safeComponent(const QString &part) {
+bool validProjectPathComponent(const QString &part) {
     static const QRegularExpression invalid(QStringLiteral(R"([<>:"/\\|?*\x00-\x1f])"));
     static const QRegularExpression device(
         QStringLiteral(R"(^(CON|PRN|AUX|NUL|COM[0-9\x{00b9}\x{00b2}\x{00b3}]|LPT[0-9\x{00b9}\x{00b2}\x{00b3}])(?:\.|$))"),
@@ -31,7 +32,6 @@ bool safeComponent(const QString &part) {
            !part.endsWith('.') && !part.endsWith(' ') && !invalid.match(part).hasMatch() &&
            !device.match(part).hasMatch();
 }
-} // namespace
 bool reparsePoint(const QString &path) {
     const QFileInfo info(path);
     if (info.isSymLink() || info.isJunction())
@@ -52,7 +52,7 @@ bool validProjectPath(const QString &relative) {
     if (parts.size() < 2 || parts.size() > 33)
         return false;
     for (const auto &part : parts)
-        if (!safeComponent(part))
+        if (!validProjectPathComponent(part))
             return false;
     return true;
 }

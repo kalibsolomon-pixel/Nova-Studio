@@ -61,11 +61,12 @@ BatchDialog::BatchDialog(BatchContext c, QWidget *parent) : QDialog(parent), con
     auto title = new QLabel("Batch processing");
     title->setFont(ui::font(ui::Type::Heading));
     root->addWidget(title);
-    auto subtitle = ui::hint("Choose the textures, build an operation stack, then preview and run it. "
-                             "A dry run writes nothing.");
+    auto subtitle = ui::hint("Choose textures and operations. Preview the effect, then choose Dry run to check every file.");
+    subtitle->setWordWrap(true);
     root->addWidget(subtitle);
     root->addSpacing(ui::SpaceS);
     auto split = new QSplitter;
+    split->setChildrenCollapsible(false);
     split->setHandleWidth(ui::SpaceXL);
     split->setProperty("role", "gutter");
     root->addWidget(split, 1);
@@ -149,7 +150,8 @@ BatchDialog::BatchDialog(BatchContext c, QWidget *parent) : QDialog(parent), con
     // Only the controls a mode actually uses stay enabled: native mode writes the
     // .nvdoc in place (originals go to the transaction folder), so PNG folder/pattern
     // apply only to PNG export, and the PNG backup folder never applies.
-    auto sync = [this] {
+    auto browse = new QPushButton;
+    auto sync = [this, browse] {
         const int mode = sourceMode->currentIndex();
         const bool native = mode != int(batch::SourceMode::ExportedPng);
         const bool exporting = mode == int(batch::SourceMode::NativeWithExport) ||
@@ -162,7 +164,7 @@ BatchDialog::BatchDialog(BatchContext c, QWidget *parent) : QDialog(parent), con
             toDirectory->setChecked(true);
         toDirectory->setText(native ? "Separate folder for exported PNGs" : "Separate output folder");
         toDirectory->setEnabled(!native || exporting);
-        for (QWidget *w : std::initializer_list<QWidget *>{directory, pattern, overwrite})
+        for (QWidget *w : std::initializer_list<QWidget *>{directory, pattern, overwrite, browse})
             w->setEnabled((!native || exporting) && toDirectory->isChecked());
         layerNames->setEnabled(layerScope->currentIndex() == int(batch::LayerScope::Selected));
         frameList->setEnabled(frameScope->currentIndex() == int(batch::FrameScope::Selected) ||
@@ -243,8 +245,7 @@ BatchDialog::BatchDialog(BatchContext c, QWidget *parent) : QDialog(parent), con
     auto emptyStack = new QVBoxLayout(emptyState);
     emptyStack->setSpacing(ui::SpaceXL);
     emptyStack->setContentsMargins(ui::Space3XL, ui::Space3XL, ui::Space3XL, ui::Space3XL);
-    auto emptySteps = new QLabel("No operations yet. Add one, or choose a saved pipeline above; "
-                                 "steps run top to bottom.");
+    auto emptySteps = new QLabel("Add an operation or choose a saved pipeline above. Steps run from top to bottom.");
     emptySteps->setObjectName("batchStepsEmpty");
     emptySteps->setProperty("role", "hint");
     emptySteps->setWordWrap(true);
@@ -326,10 +327,14 @@ BatchDialog::BatchDialog(BatchContext c, QWidget *parent) : QDialog(parent), con
     auto sampleWidget = new QWidget;
     samples = new QGridLayout(sampleWidget);
     samples->setContentsMargins(0, 0, 0, 0);
-    auto refreshPreview = new QPushButton("Preview samples");
+    refreshPreview = new QPushButton("Preview samples");
     refreshPreview->setObjectName("batchPreview");
     auto previewRow = new QHBoxLayout;
     previewRow->addWidget(refreshPreview);
+    legend = ui::hint("Before → After");
+    legend->setObjectName("batchSampleLegend");
+    legend->hide();
+    previewRow->addWidget(legend);
     previewRow->addStretch();
     ov->addLayout(previewRow);
     ov->addWidget(sampleWidget);
@@ -342,7 +347,6 @@ BatchDialog::BatchDialog(BatchContext c, QWidget *parent) : QDialog(parent), con
     directory = ui::pathField(QFileInfo(context.root).absolutePath() + "/" + QFileInfo(context.root).fileName() +
                               "-batch-" + QDateTime::currentDateTime().toString("yyyyMMdd-HHmm"));
     directory->setObjectName("batchDirectory");
-    auto browse = new QPushButton;
     browse->setIcon(ui::lineIcon("folder"));
     browse->setProperty("role", "icon");
     browse->setFixedSize(ui::ControlHeight, ui::ControlHeight);
@@ -375,7 +379,11 @@ BatchDialog::BatchDialog(BatchContext c, QWidget *parent) : QDialog(parent), con
     grid->addWidget(inPlace, 5, 0, 1, 3);
     grid->addWidget(dependent("Backups"), 6, 0);
     grid->addWidget(backup, 6, 1, 1, 2);
-    ov->addLayout(grid);
+    auto destinations = new QWidget;
+    grid->setContentsMargins(0, 0, 0, 0);
+    destinations->setLayout(grid);
+    ov->addWidget(destinations);
+    settingsPanels = {targetsBox, pipeBox, destinations};
     auto runRow = new QHBoxLayout;
     dryRun = new QPushButton("Dry run");
     dryRun->setObjectName("batchDryRun");
@@ -389,9 +397,17 @@ BatchDialog::BatchDialog(BatchContext c, QWidget *parent) : QDialog(parent), con
     cancelButton->hide(); // shown only while a job runs
     summary = new QLabel("Run a dry run to review every target before writing.");
     summary->setObjectName("batchSummary");
+    summary->setTextFormat(Qt::PlainText);
     summary->setWordWrap(true);
     summary->setProperty("role", "hint");
-    ov->addWidget(summary);
+    auto reviewRow = new QHBoxLayout;
+    reviewRow->addWidget(summary, 1);
+    issuesOnly = new QCheckBox("Issues only");
+    issuesOnly->setObjectName("batchIssuesOnly");
+    issuesOnly->setToolTip("Show conflicts and invalid files. The batch still processes every ready file.");
+    issuesOnly->hide();
+    reviewRow->addWidget(issuesOnly);
+    ov->addLayout(reviewRow);
     progress = new QProgressBar;
     progress->setObjectName("batchProgress");
     progress->hide(); // an idle, empty bar reads as a divider; it appears with a running job
@@ -403,10 +419,13 @@ BatchDialog::BatchDialog(BatchContext c, QWidget *parent) : QDialog(parent), con
     results->headerItem()->setToolTip(2, "Output file, or the message explaining why a target was skipped");
     results->setRootIsDecorated(false);
     results->setUniformRowHeights(true);
+    results->setTextElideMode(Qt::ElideLeft);
     results->header()->setSectionResizeMode(0, QHeaderView::Interactive);
     results->header()->setMinimumSectionSize(72);
     results->header()->setStretchLastSection(false);
     results->header()->setSectionResizeMode(2, QHeaderView::Stretch);
+    results->header()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
+    results->header()->setSectionResizeMode(3, QHeaderView::ResizeToContents);
     // Until a dry run fills it, the results table says what will appear there.
     auto noResults = ui::emptyState("Target status and output will appear here.");
     noResults->setObjectName("batchResultsEmpty");
@@ -417,9 +436,17 @@ BatchDialog::BatchDialog(BatchContext c, QWidget *parent) : QDialog(parent), con
         noResults->setVisible(r->topLevelItemCount() == 0);
     });
     results->setMinimumHeight(120);
+    connect(issuesOnly, &QCheckBox::toggled, this, [this](bool problems) {
+        runButton->setText(problems ? "Run all ready files" : "Run batch");
+        for (int index = 0; index < results->topLevelItemCount(); ++index) {
+            auto row = results->topLevelItem(index);
+            row->setHidden(problems && row->data(1, Qt::UserRole).toBool());
+        }
+    });
     ov->addWidget(results, 1);
     status = new QLabel;
     status->setObjectName("batchStatus");
+    status->setTextFormat(Qt::PlainText);
     status->setWordWrap(true);
     status->setMinimumHeight(status->fontMetrics().lineSpacing());
     status->setTextInteractionFlags(Qt::TextSelectableByMouse);
@@ -470,7 +497,11 @@ BatchDialog::BatchDialog(BatchContext c, QWidget *parent) : QDialog(parent), con
         if (!updating)
             resolve();
     });
-    connect(steps, &QListWidget::currentRowChanged, this, [this](int row) {
+    connect(steps, &QListWidget::currentRowChanged, this, [this, up, down, dup, rem](int row) {
+        up->setEnabled(row > 0);
+        down->setEnabled(row >= 0 && row + 1 < steps->count());
+        dup->setEnabled(row >= 0 && steps->count() < 64);
+        rem->setEnabled(row >= 0);
         if (updating)
             return;
         if (row >= 0 && row < int(pipeline.steps.size()))
@@ -603,6 +634,8 @@ BatchDialog::~BatchDialog() {
         cancel->store(true);
     if (job.isRunning())
         job.waitForFinished();
+    if (nativeJob.isRunning())
+        nativeJob.waitForFinished();
 }
 void BatchDialog::loadPresets() {
     presetBox->clear();
@@ -670,6 +703,68 @@ void BatchDialog::invalidate() {
         return;
     planned = false;
     runButton->setEnabled(false);
+    currentPlan = {};
+    nativePlan = {};
+    results->clear();
+    issuesOnly->setChecked(false);
+    issuesOnly->hide();
+    summary->setToolTip({});
+    clearSamples();
+    progress->hide();
+    status->clear();
+    const auto enabled = pipeline.enabledSteps();
+    const bool ready = !resolved.isEmpty() && enabled > 0;
+    refreshPreview->setEnabled(ready);
+    dryRun->setEnabled(ready);
+    summary->setText(resolved.isEmpty() ? "No textures match. Choose another target or adjust the search."
+                     : pipeline.steps.empty() ? "Add an operation to preview these textures."
+                     : !enabled ? "Enable at least one operation to continue."
+                     : "Check the output settings, then choose Dry run. This step writes no files.");
+}
+void BatchDialog::clearSamples() {
+    legend->hide();
+    while (auto item = samples->takeAt(0)) {
+        delete item->widget();
+        delete item;
+    }
+}
+void BatchDialog::setRunning(bool active) {
+    running = active;
+    planned = false;
+    for (auto panel : settingsPanels)
+        panel->setEnabled(!active);
+    refreshPreview->setEnabled(!active);
+    dryRun->setEnabled(!active);
+    runButton->setEnabled(false);
+    cancelButton->setEnabled(active);
+    cancelButton->setVisible(active);
+    if (active) {
+        issuesOnly->setChecked(false);
+        issuesOnly->hide();
+        summary->setText("Processing the reviewed files…");
+        summary->setToolTip({});
+    } else {
+        summary->setText("Batch results");
+    }
+}
+void BatchDialog::showReview(int ready, int conflicts, int invalid, const QString &details) {
+    planned = ready > 0;
+    runButton->setEnabled(planned);
+    issuesOnly->setChecked(false);
+    issuesOnly->setVisible(ready > 0 && conflicts + invalid > 0);
+    QStringList counts{QString("%1 ready").arg(ready)};
+    if (conflicts)
+        counts << (conflicts == 1 ? QString("1 conflict") : QString("%1 conflicts").arg(conflicts));
+    if (invalid)
+        counts << QString("%1 invalid").arg(invalid);
+    summary->setText(counts.join(" · "));
+    summary->setToolTip(details);
+    status->setText(!planned ? "No files are ready. Check the messages in the Output column."
+                    : nativeMode() && layerScope->currentIndex() == int(batch::LayerScope::CompositeOnly)
+                        ? "Run batch exports the composite to the output folder."
+                    : nativeMode() ? "Run batch updates editable documents with verified backups."
+                    : inPlace->isChecked() ? "Run batch backs up and replaces the original PNGs."
+                    : "Run batch writes copies to the output folder.");
 }
 batch::Output BatchDialog::output() const {
     batch::Output out;
@@ -681,13 +776,12 @@ batch::Output BatchDialog::output() const {
     return out;
 }
 void BatchDialog::previewSamples() {
+    if (running)
+        return;
+    clearSamples();
     if (nativeMode()) {
         previewNativeSamples();
         return;
-    }
-    while (auto item = samples->takeAt(0)) {
-        delete item->widget();
-        delete item;
     }
     auto copy = pipeline;
     QString error;
@@ -699,8 +793,11 @@ void BatchDialog::previewSamples() {
     QStringList chosen;
     for (int k = 0; k < 4 && k < resolved.size(); ++k)
         chosen.append(resolved[int(qint64(k) * resolved.size() / std::min<qsizetype>(4, resolved.size()))]);
+    legend->setVisible(!chosen.isEmpty());
     for (int k = 0; k < chosen.size(); ++k) {
         auto beforeLabel = new QLabel, afterLabel = new QLabel, caption = new QLabel;
+        caption->setObjectName("batchSampleCaption");
+        caption->setTextFormat(Qt::PlainText);
         caption->setWordWrap(true);
         caption->setMaximumWidth(150);
         caption->setText(QFileInfo(chosen[k]).fileName() + "\n…");
@@ -712,8 +809,10 @@ void BatchDialog::previewSamples() {
         const QString source = context.root + '/' + chosen[k];
         ops::Context ctx;
         ctx.palette = context.palette;
-        auto watcher = new QFutureWatcher<std::pair<QImage, ops::Result>>(this);
-        connect(watcher, &QFutureWatcherBase::finished, this, [=] {
+        // A new sample set can replace this one before decoding finishes.
+        // Tie both the watcher and the callback to this sample's lifetime.
+        auto watcher = new QFutureWatcher<std::pair<QImage, ops::Result>>(caption);
+        connect(watcher, &QFutureWatcherBase::finished, caption, [=] {
             watcher->deleteLater();
             const auto [in, r] = watcher->result();
             beforeLabel->setPixmap(thumb(in));
@@ -723,7 +822,9 @@ void BatchDialog::previewSamples() {
                                  .arg(in.width())
                                  .arg(in.height())
                                  .arg(r.ok() ? QString("%1×%2").arg(r.image.width()).arg(r.image.height()) : QString("—"))
-                                 .arg(r.ok() ? QString("%1 step(s)").arg(copy.enabledSteps()) : r.error));
+                                 .arg(r.ok() ? (copy.enabledSteps() == 1 ? QString("1 step")
+                                                                         : QString("%1 steps").arg(copy.enabledSteps()))
+                                             : r.error));
         });
         watcher->setFuture(QtConcurrent::run([source, copy, ctx] {
             const auto in = loadPng(source);
@@ -788,24 +889,17 @@ bool BatchDialog::runNativeDryRun() {
                                                  item.outputSize.isValid()
                                                      ? QString("%1×%2").arg(item.outputSize.width()).arg(item.outputSize.height())
                                                      : QString()});
+        row->setToolTip(0, item.relative);
         row->setToolTip(2, detail);
+        row->setData(1, Qt::UserRole, item.status == batch::NativeItem::Status::Ready);
         if (item.status != batch::NativeItem::Status::Ready)
             row->setForeground(1, QColor(229, 115, 115));
     }
-    summary->setText(nativePlan.summary() +
-                     "\nNative documents keep layers, UUIDs, visibility, opacity and frames; nothing is flattened."
-                     "\nOriginals are copied to the transaction folder and each replacement is verified.");
-    planned = nativePlan.ready > 0;
-    runButton->setEnabled(planned);
-    status->setText(planned ? "Review targets, layers and frames, then run." : "Nothing is ready to process.");
+    showReview(nativePlan.ready, nativePlan.conflicts, nativePlan.invalid, nativePlan.summary());
     return planned;
 }
 void BatchDialog::previewNativeSamples() {
-    while (auto item = samples->takeAt(0)) {
-        delete item->widget();
-        delete item;
-    }
-    if (nativePlan.items.empty())
+    if (!planned)
         runNativeDryRun();
     int k = 0;
     const auto options = nativeOptions();
@@ -815,6 +909,8 @@ void BatchDialog::previewNativeSamples() {
         QImage before, after;
         QString error;
         auto beforeLabel = new QLabel, afterLabel = new QLabel, caption = new QLabel;
+        caption->setTextFormat(Qt::PlainText);
+        caption->setObjectName("batchSampleCaption");
         caption->setWordWrap(true);
         caption->setMaximumWidth(150);
         if (batch::previewNative(pipeline, item, context.root, options, &before, &after, &error)) {
@@ -830,6 +926,7 @@ void BatchDialog::previewNativeSamples() {
         samples->addWidget(caption, row, column + 2);
         ++k;
     }
+    legend->setVisible(k > 0);
 }
 batch::NativeRecovery BatchDialog::recoverJournal(const QString &journal, bool rollback, bool apply) {
     return batch::recoverNative(journal, rollback, apply);
@@ -847,12 +944,8 @@ bool BatchDialog::startNative() {
                                   .arg(options.transactionRoot),
                               QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel) != QMessageBox::Yes)
         return false;
-    running = true;
+    setRunning(true);
     cancel = std::make_shared<std::atomic_bool>(false);
-    runButton->setEnabled(false);
-    dryRun->setEnabled(false);
-    cancelButton->setEnabled(true);
-    cancelButton->show();
     progress->setRange(0, int(nativePlan.items.size()));
     progress->setValue(0);
     progress->show();
@@ -868,17 +961,14 @@ bool BatchDialog::startNative() {
         watcher->deleteLater();
         const auto report = watcher->result();
         nativePlan = *shared;
-        running = false;
-        planned = false;
-        dryRun->setEnabled(true);
-        cancelButton->setEnabled(false);
-        cancelButton->hide();
+        setRunning(false);
         progress->setValue(progress->maximum());
         for (int i = 0; i < results->topLevelItemCount() && i < int(nativePlan.items.size()); ++i) {
             const auto &item = nativePlan.items[size_t(i)];
             auto row = results->topLevelItem(i);
             row->setText(1, batch::nativeStatusName(item.status));
             row->setText(2, item.message);
+            row->setToolTip(2, item.message);
             row->setForeground(1, item.status == batch::NativeItem::Status::Done ? QColor(129, 199, 132)
                                                                                   : QColor(229, 115, 115));
         }
@@ -893,16 +983,20 @@ bool BatchDialog::startNative() {
                             .arg(report.error.isEmpty() ? QString() : "\n" + report.error));
         emit nativeFinished(report);
     });
-    watcher->setFuture(QtConcurrent::run([this, shared, pipe, options, ctx, token, count, rootPath] {
+    nativeJob = QtConcurrent::run([this, shared, pipe, options, ctx, token, count, rootPath] {
         return batch::executeNative(pipe, *shared, rootPath, options, ctx, token.get(), [this, count](int) {
             const int n = ++*count;
             QMetaObject::invokeMethod(progress, [this, n] { progress->setValue(n); }, Qt::QueuedConnection);
         });
-    }));
+    });
+    watcher->setFuture(nativeJob);
     status->setText("Running native batch in the background…");
     return true;
 }
 bool BatchDialog::runDryRun() {
+    if (running)
+        return false;
+    progress->hide();
     if (nativeMode())
         return runNativeDryRun();
     if(context.sourceGuard) { const auto error=context.sourceGuard();if(!error.isEmpty()){status->setText(error);planned=false;runButton->setEnabled(false);return false;} }
@@ -913,14 +1007,13 @@ bool BatchDialog::runDryRun() {
                                                  item.message.isEmpty() ? item.output : item.message,
                                                  item.outputSize.isValid() ? QString("%1×%2").arg(item.outputSize.width()).arg(item.outputSize.height())
                                                                            : QString()});
+        row->setToolTip(0, item.relative);
+        row->setToolTip(2, row->text(2));
+        row->setData(1, Qt::UserRole, item.status == batch::Item::Status::Ready);
         if (item.status != batch::Item::Status::Ready)
             row->setForeground(1, QColor(229, 115, 115));
     }
-    summary->setText(currentPlan.summary() + (output().inPlace ? "\nOriginals will be replaced after backups are written."
-                                                                : "\nOriginal files will not be modified."));
-    planned = currentPlan.ready > 0;
-    runButton->setEnabled(planned);
-    status->setText(planned ? "Review the dry run, then run the batch." : "Nothing is ready to process.");
+    showReview(currentPlan.ready, currentPlan.conflicts, currentPlan.invalid, currentPlan.summary());
     return planned;
 }
 bool BatchDialog::start() {
@@ -938,12 +1031,8 @@ bool BatchDialog::start() {
                                   .arg(out.backupDirectory),
                               QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel) != QMessageBox::Yes)
         return false;
-    running = true;
+    setRunning(true);
     cancel = std::make_shared<std::atomic_bool>(false);
-    runButton->setEnabled(false);
-    dryRun->setEnabled(false);
-    cancelButton->setEnabled(true);
-    cancelButton->show();
     progress->setRange(0, int(currentPlan.items.size()));
     progress->setValue(0);
     progress->show();
@@ -958,17 +1047,14 @@ bool BatchDialog::start() {
         watcher->deleteLater();
         const auto report = watcher->result();
         currentPlan = *shared;
-        running = false;
-        planned = false;
-        dryRun->setEnabled(true);
-        cancelButton->setEnabled(false);
-        cancelButton->hide();
+        setRunning(false);
         progress->setValue(progress->maximum());
         for (int i = 0; i < results->topLevelItemCount() && i < int(currentPlan.items.size()); ++i) {
             const auto &item = currentPlan.items[size_t(i)];
             auto row = results->topLevelItem(i);
             row->setText(1, batch::statusName(item.status));
             row->setText(2, item.status == batch::Item::Status::Done ? item.output : item.message);
+            row->setToolTip(2, row->text(2));
             row->setForeground(1, item.status == batch::Item::Status::Done ? QColor(129, 199, 132) : QColor(229, 115, 115));
         }
         status->setText(QString("Done %1 · failed %2 · skipped %3 · canceled %4 · %5 ms\nManifest: %6%7")

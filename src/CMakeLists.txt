@@ -77,6 +77,7 @@ if(WIN32)
   target_link_libraries(nova-mcp-protocol PRIVATE advapi32 shell32 ole32)
 endif()
 add_library(nova-mcp-service STATIC
+  mcp/pixel_art.cpp mcp/pixel_art.h
   mcp/inspection.cpp mcp/inspection.h mcp/scope.cpp mcp/scope.h mcp/service.cpp mcp/service.h
   mcp/sources.cpp mcp/sources.h mcp/relationships.cpp mcp/relationships.h mcp/vanilla_access.cpp mcp/vanilla_access.h mcp/fix_tool.cpp mcp/fix_tool.h mcp/migration_tool.cpp mcp/migration_tool.h
   mcp/changeset.cpp mcp/changeset.h)
@@ -123,9 +124,12 @@ add_library(nova-workspace STATIC
   ui/uv_editor.cpp
   ui/display_editor.cpp
   ui/modelauthor.h ui/modelauthor.cpp
-  ui/resourcetools.h ui/resourcetools.cpp ui/resourceworkspace.cpp
+  ui/resourcetools.h ui/resourcetools.cpp ui/resourceworkspace.cpp ui/asset_creation.cpp
   ui/mcp_access.cpp ui/mcp_setup.cpp ui/mcp_setup.h ui/agent_session.cpp ui/agent_conversation.cpp ui/agent_conversation.h
-  ui/search.cpp ui/search.h
+  ui/search.cpp ui/search.h ui/shortcutkeys.h
+  ui/jsoneditor.cpp ui/jsoneditor.h
+  ui/agent_tasks.cpp ui/agent_tasks.h
+  ui/animation_export_ui.cpp
   ui/workflow_review.cpp
   ui/agent_changes.cpp ui/changeset_review.cpp ui/changeset_review.h
   ui/model_materials.cpp

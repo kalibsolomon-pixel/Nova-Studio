@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "panels.h"
 #include "theme.h"
+#include <QClipboard>
 #include <QColorDialog>
 #include <QComboBox>
 #include <QFileDialog>
 #include <QGridLayout>
 #include <QHBoxLayout>
 #include <QInputDialog>
+#include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
@@ -15,14 +17,21 @@
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPushButton>
+#include <QScrollArea>
 #include <QSlider>
 #include <QSpinBox>
+#include <QStackedLayout>
+#include <QStyledItemDelegate>
+#include <QTimer>
 #include <QToolButton>
 #include <QVBoxLayout>
 #include <algorithm>
 
 namespace nova {
 namespace {
+QString hexColour(QRgb c) {
+    return qAlpha(c) == 255 ? QColor::fromRgba(c).name(QColor::HexRgb).toUpper() : ops::colorName(c);
+}
 // A colour-channel slider: its track previews the colours the channel reaches, and the
 // handle carries the current colour, as in dedicated paint tools.
 class ChannelSlider : public QSlider {
@@ -65,72 +74,142 @@ class ChannelSlider : public QSlider {
     }
 };
 } // namespace
-// Compact palette swatches; click = foreground, right-click = background,
-// double-click = edit (user palettes), context menu for removal.
-class SwatchGrid : public QWidget {
+// Each colour is a real list item so keyboard navigation and assistive technology
+// use the same grid as the pointer. The surrounding Colours dock owns scrolling.
+class SwatchGrid : public QListWidget {
+    static constexpr int Cell = 21;
+    class SwatchDelegate : public QStyledItemDelegate {
+      public:
+        using QStyledItemDelegate::QStyledItemDelegate;
+        QSize sizeHint(const QStyleOptionViewItem &, const QModelIndex &) const override { return {Cell, Cell}; }
+        void paint(QPainter *p, const QStyleOptionViewItem &option, const QModelIndex &index) const override {
+            const auto &t = ui::current();
+            const QRect r = option.rect.adjusted(1, 1, -1, -1);
+            p->save();
+            p->fillRect(r, t.checkerDark);
+            p->fillRect(r.adjusted(0, 0, -r.width() / 2, -r.height() / 2), t.checkerLight);
+            p->fillRect(r.adjusted(r.width() / 2, r.height() / 2, 0, 0), t.checkerLight);
+            p->fillRect(r, index.data(Qt::UserRole).value<QColor>());
+            QColor rim = t.text;
+            rim.setAlpha(45);
+            const bool active = option.state.testFlag(QStyle::State_HasFocus);
+            const bool hover = option.state.testFlag(QStyle::State_MouseOver);
+            p->setPen(active || hover ? Qt::white : rim);
+            p->drawRect(r.adjusted(0, 0, -1, -1));
+            if (active || hover) {
+                p->setPen(Qt::black);
+                p->drawRect(r.adjusted(1, 1, -2, -2));
+            }
+            if (active)
+                p->fillRect(r.left() + 3, r.bottom() - 4, r.width() - 6, 2, Qt::white);
+            p->restore();
+        }
+    };
+    void fitRows() {
+        const int columns = std::max(1, viewport()->width() / Cell);
+        const int height = ((count() + columns - 1) / columns) * Cell;
+        if (minimumHeight() != height)
+            setFixedHeight(height);
+    }
+    void resizeEvent(QResizeEvent *event) override {
+        QListWidget::resizeEvent(event);
+        fitRows();
+    }
+    void revealCurrent() {
+        if (currentRow() < 0)
+            return;
+        for (auto parent = parentWidget(); parent; parent = parent->parentWidget())
+            if (auto scroll = qobject_cast<QScrollArea *>(parent)) {
+                const auto center = viewport()->mapTo(scroll->widget(), visualItemRect(currentItem()).center());
+                scroll->ensureVisible(center.x(), center.y(), Cell, Cell);
+                break;
+            }
+    }
+    void focusInEvent(QFocusEvent *event) override {
+        QListWidget::focusInEvent(event);
+        if (count() && currentRow() < 0)
+            setCurrentRow(0);
+        revealCurrent();
+    }
+    bool event(QEvent *event) override {
+        if (event->type() == QEvent::ShortcutOverride && currentRow() >= 0 &&
+            static_cast<QKeyEvent *>(event)->matches(QKeySequence::Copy)) {
+            event->accept();
+            return true;
+        }
+        return QListWidget::event(event);
+    }
+    void keyPressEvent(QKeyEvent *event) override {
+        if (currentRow() >= 0 && event->matches(QKeySequence::Copy)) {
+            QGuiApplication::clipboard()->setText(hexColour(colors[size_t(currentRow())]));
+            return;
+        }
+        if (currentRow() >= 0 && (event->key() == Qt::Key_Return || event->key() == Qt::Key_Enter ||
+                                   event->key() == Qt::Key_Space)) {
+            picked(currentRow(), event->modifiers().testFlag(Qt::ShiftModifier));
+            return;
+        }
+        QListWidget::keyPressEvent(event);
+        revealCurrent();
+    }
+    void mousePressEvent(QMouseEvent *event) override {
+        const int i = indexAt(event->position().toPoint()).row();
+        if (i < 0 || (event->button() != Qt::LeftButton && event->button() != Qt::RightButton))
+            return;
+        setCurrentRow(i);
+        if (event->button() == Qt::RightButton && editable && (event->modifiers() & Qt::ControlModifier))
+            removeAt(i);
+        else
+            picked(i, event->button() == Qt::RightButton);
+    }
+    void mouseDoubleClickEvent(QMouseEvent *event) override {
+        const int i = indexAt(event->position().toPoint()).row();
+        if (i >= 0 && editable && event->button() == Qt::LeftButton)
+            edit(i);
+    }
+
   public:
     std::vector<QRgb> colors;
     std::function<void(int, bool)> picked;
     std::function<void(int)> edit, removeAt;
     bool editable = false;
-    int cell = 16;
-    using QWidget::QWidget;
-    int columns() const { return std::max(1, (width() - 2) / cell); }
-    QSize sizeHint() const override {
-        const int rows = int((colors.size() + 9) / 10);
-        return {10 * cell + 2, std::max(1, rows) * cell + 2};
+
+    SwatchGrid() {
+        setViewMode(QListView::IconMode);
+        setMovement(QListView::Static);
+        setResizeMode(QListView::Adjust);
+        setGridSize({Cell, Cell});
+        setSpacing(0);
+        setFrameShape(QFrame::NoFrame);
+        setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        setUniformItemSizes(true);
+        setMouseTracking(true);
+        setItemDelegate(new SwatchDelegate(this));
+        setAccessibleDescription("Arrow keys move. Enter sets foreground. Shift+Enter sets background. Ctrl+C copies hex.");
     }
-    int heightForWidth(int w) const override {
-        const int cols = std::max(1, (w - 2) / cell);
-        return int((colors.size() + cols - 1) / cols) * cell + 2;
-    }
-    bool hasHeightForWidth() const override { return true; }
-    int indexAt(QPoint p) const {
-        const int i = (p.y() / cell) * columns() + p.x() / cell;
-        return p.x() / cell < columns() && i >= 0 && i < int(colors.size()) ? i : -1;
-    }
-    void paintEvent(QPaintEvent *) override {
-        QPainter p(this);
-        const int cols = columns();
-        for (int i = 0; i < int(colors.size()); ++i) {
-            const QRect r((i % cols) * cell, (i / cols) * cell, cell - 1, cell - 1);
-            p.fillRect(r, ui::current().checkerDark);
-            p.fillRect(r.adjusted(0, 0, -r.width() / 2, -r.height() / 2), ui::current().checkerLight);
-            p.fillRect(r.adjusted(r.width() / 2, r.height() / 2, 0, 0), ui::current().checkerLight);
-            p.fillRect(r, QColor::fromRgba(colors[size_t(i)]));
-        }
-        // A faint rim keeps swatches close to the panel colour visible as cells.
-        QColor rim = ui::current().text;
-        rim.setAlpha(40);
-        p.setPen(rim);
-        for (int i = 0; i < int(colors.size()); ++i)
-            p.drawRect(QRect((i % cols) * cell, (i / cols) * cell, cell - 2, cell - 2));
-    }
-    void mousePressEvent(QMouseEvent *e) override {
-        const int i = indexAt(e->position().toPoint());
-        if (i < 0)
+    void setColors(const std::vector<QRgb> &values, bool canEdit = false) {
+        if (colors == values && editable == canEdit)
             return;
-        if (e->button() == Qt::RightButton && editable && (e->modifiers() & Qt::ControlModifier)) {
-            if (removeAt)
-                removeAt(i);
-        } else if (picked)
-            picked(i, e->button() == Qt::RightButton);
-    }
-    void mouseDoubleClickEvent(QMouseEvent *e) override {
-        const int i = indexAt(e->position().toPoint());
-        if (i >= 0 && editable && edit)
-            edit(i);
-    }
-    bool event(QEvent *e) override {
-        if (e->type() == QEvent::ToolTip) {
-            auto he = static_cast<QHelpEvent *>(e);
-            const int i = indexAt(he->pos());
-            setToolTip(i < 0 ? QString()
-                             : ops::colorName(colors[size_t(i)]) +
-                                   "\nClick: foreground · Right-click: background" +
-                                   (editable ? "\nDouble-click: edit · Ctrl+right-click: remove" : ""));
+        int previous = currentRow();
+        if (previous >= 0) {
+            const auto found = std::find(values.begin(), values.end(), colors[size_t(previous)]);
+            if (found != values.end())
+                previous = int(found - values.begin());
         }
-        return QWidget::event(e);
+        colors = values;
+        editable = canEdit;
+        clear();
+        for (const auto color : colors) {
+            auto item = new QListWidgetItem(this);
+            item->setData(Qt::UserRole, QColor::fromRgba(color));
+            const auto name = hexColour(color);
+            item->setData(Qt::AccessibleTextRole, name);
+            item->setToolTip(name + " · Ctrl+C copies hex\nClick or Enter for foreground · Right-click or Shift+Enter for background" +
+                             (editable ? "\nDouble-click to edit · Ctrl+right-click to remove" : ""));
+        }
+        setCurrentRow(std::min(previous, count() - 1));
+        fitRows();
     }
 };
 
@@ -156,10 +235,12 @@ ColorPanel::ColorPanel(ToolState *s, PaletteStore *p, QWidget *parent) : QWidget
     auto top = new QHBoxLayout;
     fg = new QToolButton;
     fg->setObjectName("foregroundSwatch");
+    fg->setAccessibleName("Choose foreground colour");
     fg->setIconSize({30, 30});
     fg->setToolTip("Foreground colour (click to choose)");
     bg = new QToolButton;
     bg->setObjectName("backgroundSwatch");
+    bg->setAccessibleName("Choose background colour");
     bg->setIconSize({22, 22});
     bg->setToolTip("Background colour (click to choose)");
     auto swap = ui::iconButton("swap-colors", "Swap colours (X)");
@@ -169,6 +250,18 @@ ColorPanel::ColorPanel(ToolState *s, PaletteStore *p, QWidget *parent) : QWidget
     top->addWidget(swap);
     top->addWidget(reset);
     top->addStretch();
+    auto copyHex = new QPushButton("Copy hex");
+    copyHex->setObjectName("copyForegroundHex");
+    copyHex->setToolTip("Copy the foreground colour, including transparency");
+    top->addWidget(copyHex);
+    auto copied = new QTimer(copyHex);
+    copied->setSingleShot(true);
+    connect(copyHex, &QPushButton::clicked, this, [this, copyHex, copied] {
+        QGuiApplication::clipboard()->setText(hexColour(state->foreground));
+        copyHex->setText("Copied");
+        copied->start(1500);
+    });
+    connect(copied, &QTimer::timeout, copyHex, [copyHex] { copyHex->setText("Copy hex"); });
     v->addLayout(top);
     // Hex shares its row with the slider model, as in other colour pickers; the field keeps
     // room for the longest code (#AARRGGBB), so the palette below stays in view.
@@ -179,6 +272,7 @@ ColorPanel::ColorPanel(ToolState *s, PaletteStore *p, QWidget *parent) : QWidget
     hexRow->addWidget(hexLabel);
     hex = new QLineEdit;
     hex->setObjectName("colorHex");
+    hex->setAccessibleName("Foreground hex colour");
     hex->setToolTip("Hexadecimal colour: #RRGGBB or #AARRGGBB");
     hex->setMinimumWidth(hex->fontMetrics().horizontalAdvance("#AARRGGBB") + 2 * ui::SpaceL + 2 * ui::SpaceS);
     hexRow->addWidget(hex, 1);
@@ -190,6 +284,12 @@ ColorPanel::ColorPanel(ToolState *s, PaletteStore *p, QWidget *parent) : QWidget
     model->setAccessibleName("Colour slider model");
     hexRow->addWidget(model);
     v->addLayout(hexRow);
+    auto hexError = new QLabel("Use #RRGGBB or #AARRGGBB. Colour unchanged.");
+    hexError->setObjectName("colourHexError");
+    hexError->setProperty("role", "warning");
+    hexError->setWordWrap(true);
+    hexError->hide();
+    v->addWidget(hexError);
     auto grid2 = new QGridLayout;
     grid2->setHorizontalSpacing(4);
     grid2->setVerticalSpacing(2);
@@ -200,6 +300,9 @@ ColorPanel::ColorPanel(ToolState *s, PaletteStore *p, QWidget *parent) : QWidget
         l->setProperty("role", "hint");
         slider[i] = new ChannelSlider;
         channel[i] = new QSpinBox;
+        static const QString descriptions[] = {"Hue", "Saturation", "Value"};
+        slider[i]->setAccessibleName(descriptions[i]);
+        channel[i]->setAccessibleName(descriptions[i]);
         channel[i]->setButtonSymbols(QAbstractSpinBox::NoButtons); // compact value field; wheel and keys step
         slider[i]->setRange(0, i == 0 ? 359 : 100);
         channel[i]->setRange(0, i == 0 ? 359 : 100);
@@ -229,8 +332,10 @@ ColorPanel::ColorPanel(ToolState *s, PaletteStore *p, QWidget *parent) : QWidget
         return l;
     };
     const char *rgbNames[3] = {"R", "G", "B"};
+    const char *rgbDescriptions[3] = {"Red", "Green", "Blue"};
     for (int i = 0; i < 3; ++i) {
         rgb[i] = new QSpinBox;
+        rgb[i]->setAccessibleName(rgbDescriptions[i]);
         rgb[i]->setRange(0, 255);
         rgb[i]->setButtonSymbols(QAbstractSpinBox::NoButtons);
         rgb[i]->setObjectName(QString("rgb%1").arg(rgbNames[i]));
@@ -242,6 +347,7 @@ ColorPanel::ColorPanel(ToolState *s, PaletteStore *p, QWidget *parent) : QWidget
         });
     }
     alpha = new QSpinBox;
+    alpha->setAccessibleName("Alpha");
     alpha->setRange(0, 255);
     alpha->setButtonSymbols(QAbstractSpinBox::NoButtons);
     alpha->setObjectName("rgbA");
@@ -254,17 +360,26 @@ ColorPanel::ColorPanel(ToolState *s, PaletteStore *p, QWidget *parent) : QWidget
     grid2->addLayout(rgbRow, 3, 0, 1, 3);
     v->addLayout(grid2);
     v->addSpacing(ui::SpaceS);
-    v->addWidget(ui::sectionTitle("Recent"));
-    recentRow = new QWidget;
-    auto rl = new QHBoxLayout(recentRow);
-    rl->setContentsMargins(0, 0, 0, 0);
-    rl->setSpacing(2);
-    v->addWidget(recentRow);
+    auto recentHeader = new QHBoxLayout;
+    recentHeader->addWidget(ui::sectionTitle("Recent"), 1);
+    saveRecent = new QToolButton;
+    saveRecent->setObjectName("saveRecentPalette");
+    saveRecent->setText("Save as palette…");
+    saveRecent->setToolTip("Create a palette from recent colours, newest first");
+    recentHeader->addWidget(saveRecent);
+    v->addLayout(recentHeader);
+    recent = new SwatchGrid;
+    recent->setObjectName("recentSwatches");
+    recent->setAccessibleName("Recent colours");
+    recentHint = ui::hint("Paint colours appear here.");
+    v->addWidget(recentHint);
+    v->addWidget(recent);
     v->addSpacing(ui::SpaceS);
     v->addWidget(ui::sectionTitle("Palette"));
     auto pRow = new QHBoxLayout;
     paletteBox = new QComboBox;
     paletteBox->setObjectName("paletteSelector");
+    paletteBox->setAccessibleName("Active palette");
     // Long palette names elide instead of widening the panel past its dock.
     paletteBox->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
     paletteBox->setMinimumContentsLength(8);
@@ -273,6 +388,7 @@ ColorPanel::ColorPanel(ToolState *s, PaletteStore *p, QWidget *parent) : QWidget
     menuButton->setProperty("novaIcon", "menu");
     menuButton->setIcon(ui::lineIcon("menu"));
     menuButton->setObjectName("paletteMenu");
+    menuButton->setAccessibleName("Palette commands");
     menuButton->setToolTip("Palette commands");
     menuButton->setPopupMode(QToolButton::InstantPopup);
     auto menu = new QMenu(menuButton);
@@ -282,6 +398,9 @@ ColorPanel::ColorPanel(ToolState *s, PaletteStore *p, QWidget *parent) : QWidget
     v->addLayout(pRow);
     grid = new SwatchGrid;
     grid->setObjectName("paletteSwatches");
+    grid->setAccessibleName("Palette colours");
+    paletteHint = ui::hint("Use the palette menu to add a colour.");
+    v->addWidget(paletteHint);
     v->addWidget(grid);
     v->addStretch();
 
@@ -299,9 +418,16 @@ ColorPanel::ColorPanel(ToolState *s, PaletteStore *p, QWidget *parent) : QWidget
     connect(reset, &QToolButton::clicked, state, &ToolState::resetColors);
     connect(model, &QComboBox::currentIndexChanged, this, [this] {
         findChild<QLabel *>("channelLabel2")->setText(model->currentIndex() == 0 ? "V" : "L");
+        const auto name = model->currentIndex() == 0 ? "Value" : "Lightness";
+        slider[2]->setAccessibleName(name);
+        channel[2]->setAccessibleName(name);
         pull();
     });
-    connect(hex, &QLineEdit::editingFinished, this, [this] {
+    connect(hex, &QLineEdit::textEdited, hexError, &QWidget::hide);
+    connect(state, &ToolState::colorsChanged, hexError, &QWidget::hide);
+    // Closing a window with this field focused can emit editingFinished while
+    // QWidget hides its children, after the window's ToolState has been destroyed.
+    connect(hex, &QLineEdit::editingFinished, state, [this, hexError] {
         bool ok = false;
         auto text = hex->text().trimmed();
         if (!text.startsWith('#'))
@@ -309,8 +435,10 @@ ColorPanel::ColorPanel(ToolState *s, PaletteStore *p, QWidget *parent) : QWidget
         const QRgb c = ops::parseColor(text, &ok);
         if (ok)
             state->setForeground(c);
-        else
-            pull();
+        hex->setText(hexColour(state->foreground));
+        hexError->setVisible(!ok);
+        if (!ok && hex->hasFocus())
+            hex->selectAll();
     });
     connect(state, &ToolState::colorsChanged, this, [this] {
         pull();
@@ -318,37 +446,37 @@ ColorPanel::ColorPanel(ToolState *s, PaletteStore *p, QWidget *parent) : QWidget
     });
     connect(paletteBox, &QComboBox::currentIndexChanged, this, [this] {
         const auto colors = activePalette();
-        grid->colors = colors;
-        grid->editable = editable() != nullptr;
-        grid->updateGeometry();
-        grid->update();
+        grid->setColors(colors, editable() != nullptr);
+        grid->setVisible(!colors.empty());
+        paletteHint->setVisible(colors.empty());
         state->palette = colors;
         state->touch();
     });
-    grid->picked = [this](int i, bool background) {
-        const QRgb c = grid->colors[size_t(i)];
-        if (background)
-            state->setBackground(c);
-        else
-            state->setForeground(c);
-    };
+    for (auto swatches : {grid, recent})
+        swatches->picked = [this, swatches](int i, bool background) {
+            const QRgb c = swatches->colors[size_t(i)];
+            if (background)
+                state->setBackground(c);
+            else
+                state->setForeground(c);
+        };
     grid->edit = [this](int i) {
         auto p = editable();
         if (!p)
             return;
-        auto c = QColorDialog::getColor(QColor::fromRgba(p->colors[size_t(i)]), this, "Edit palette colour",
+        auto updated = *p;
+        auto c = QColorDialog::getColor(QColor::fromRgba(updated.colors[size_t(i)]), this, "Edit palette colour",
                                         QColorDialog::ShowAlphaChannel);
         if (c.isValid()) {
-            p->colors[size_t(i)] = c.rgba();
-            persist();
-            rebuildPalettes(p->name);
+            updated.colors[size_t(i)] = c.rgba();
+            replaceActive(std::move(updated));
         }
     };
     grid->removeAt = [this](int i) {
         if (auto p = editable()) {
-            p->colors.erase(p->colors.begin() + i);
-            persist();
-            rebuildPalettes(p->name);
+            auto updated = *p;
+            updated.colors.erase(updated.colors.begin() + i);
+            replaceActive(std::move(updated));
         }
     };
     auto requireEditable = [this]() -> Palette * {
@@ -367,14 +495,22 @@ ColorPanel::ColorPanel(ToolState *s, PaletteStore *p, QWidget *parent) : QWidget
     menu->addAction("New palette from current", this, [this] {
         createPalette(activePaletteName() + " copy", activePalette());
     });
+    connect(saveRecent, &QToolButton::clicked, this, [this] {
+        const auto colors = recent->colors;
+        if (colors.empty())
+            return;
+        bool ok = false;
+        const auto name = QInputDialog::getText(this, "Save recent colours", "Palette name",
+                                                QLineEdit::Normal, store->uniqueName("Recent colours"), &ok);
+        if (ok && !name.trimmed().isEmpty())
+            createPalette(name, colors);
+    });
     menu->addAction("Rename…", this, [this, requireEditable] {
         if (auto p = requireEditable()) {
             bool ok = false;
             auto name = QInputDialog::getText(this, "Rename palette", "Name", QLineEdit::Normal, p->name, &ok).trimmed();
             if (ok && !name.isEmpty() && name != p->name) {
-                p->name = store->uniqueName(name);
-                persist();
-                rebuildPalettes(p->name);
+                replaceActive({store->uniqueName(name), p->colors});
             }
         }
     });
@@ -382,17 +518,17 @@ ColorPanel::ColorPanel(ToolState *s, PaletteStore *p, QWidget *parent) : QWidget
         if (auto p = requireEditable())
             if (QMessageBox::question(this, "Delete palette", "Delete “" + p->name + "”?") == QMessageBox::Yes) {
                 const auto name = p->name;
-                std::erase_if(store->palettes, [&](const Palette &x) { return x.name == name; });
-                persist();
-                rebuildPalettes();
+                auto next = *store;
+                std::erase_if(next.palettes, [&](const Palette &x) { return x.name == name; });
+                persist(next);
             }
     });
     menu->addSeparator();
     menu->addAction("Add foreground colour", this, [this, requireEditable] {
         if (auto p = requireEditable(); p && int(p->colors.size()) < Palette::MaxColors) {
-            p->colors.push_back(state->foreground);
-            persist();
-            rebuildPalettes(p->name);
+            auto updated = *p;
+            updated.colors.push_back(state->foreground);
+            replaceActive(std::move(updated));
         }
     });
     menu->addAction("Extract from image…", this, [this] {
@@ -411,19 +547,26 @@ ColorPanel::ColorPanel(ToolState *s, PaletteStore *p, QWidget *parent) : QWidget
                                {"By saturation", PaletteSort::Saturation}})
         sort->addAction(label, this, [this, requireEditable, mode] {
             if (auto p = requireEditable()) {
-                sortPalette(*p, mode);
-                persist();
-                rebuildPalettes(p->name);
+                auto updated = *p;
+                sortPalette(updated, mode);
+                replaceActive(std::move(updated));
             }
         });
     menu->addAction("Remove duplicates", this, [this, requireEditable] {
         if (auto p = requireEditable()) {
-            removeDuplicateColors(*p);
-            persist();
-            rebuildPalettes(p->name);
+            auto updated = *p;
+            removeDuplicateColors(updated);
+            replaceActive(std::move(updated));
         }
     });
     menu->addSeparator();
+    menu->addAction("Reload palettes from disk", this, [this] {
+        QString error;
+        if (store->load(&error))
+            rebuildPalettes();
+        else
+            QMessageBox::warning(this, "Palette library", error);
+    })->setObjectName("reloadPalettes");
     menu->addAction("Import…", this, [this] {
         const auto path = QFileDialog::getOpenFileName(this, "Import palette", {}, paletteFileFilter());
         if (path.isEmpty())
@@ -459,10 +602,23 @@ ColorPanel::ColorPanel(ToolState *s, PaletteStore *p, QWidget *parent) : QWidget
     rebuildRecent();
 }
 Palette *ColorPanel::editable() { return store->find(paletteBox->currentData().toString()); }
-void ColorPanel::persist() {
+void ColorPanel::replaceActive(Palette palette) {
+    auto next = *store;
+    if (auto active = next.find(activePaletteName())) {
+        *active = std::move(palette);
+        persist(next, active->name);
+    }
+}
+bool ColorPanel::persist(PaletteStore &next, QString selected) {
     QString error;
-    if (!store->save(&error))
-        QMessageBox::warning(this, "Palette library", "Palettes could not be saved: " + error);
+    if (!next.save(&error)) {
+        QMessageBox::warning(this, "Palette library", "Palettes could not be saved. " + error +
+                             "\n\nIf another window changed them, choose Reload palettes from disk and try again.");
+        return false;
+    }
+    *store = std::move(next);
+    rebuildPalettes(selected);
+    return true;
 }
 QString ColorPanel::activePaletteName() const { return paletteBox->currentData().toString(); }
 std::vector<QRgb> ColorPanel::activePalette() const {
@@ -488,10 +644,9 @@ bool ColorPanel::createPalette(const QString &name, const std::vector<QRgb> &col
     p.colors = colors;
     if (int(p.colors.size()) > Palette::MaxColors)
         p.colors.resize(Palette::MaxColors);
-    store->palettes.push_back(p);
-    persist();
-    rebuildPalettes(p.name);
-    return true;
+    auto next = *store;
+    next.palettes.push_back(p);
+    return persist(next, p.name);
 }
 void ColorPanel::rebuildPalettes(const QString &select) {
     const auto keep = select.isEmpty() ? activePaletteName() : select;
@@ -505,26 +660,13 @@ void ColorPanel::rebuildPalettes(const QString &select) {
     emit paletteBox->currentIndexChanged(paletteBox->currentIndex());
 }
 void ColorPanel::rebuildRecent() {
-    auto layout = recentRow->layout();
-    while (auto item = layout->takeAt(0)) {
-        delete item->widget();
-        delete item;
-    }
-    for (const auto &name : state->recent.mid(0, 12)) {
-        auto b = new QToolButton;
-        b->setIconSize({14, 14});
-        b->setAutoRaise(true);
-        const QRgb c = ops::parseColor(name);
-        b->setIcon(swatchIcon(c, 14));
-        b->setToolTip(name);
-        connect(b, &QToolButton::clicked, this, [this, c] { state->setForeground(c); });
-        layout->addWidget(b);
-    }
-    if (state->recent.isEmpty()) { // use the full row before wrapping the hint
-        layout->addWidget(ui::hint("Paint colours appear here."));
-        return;
-    }
-    static_cast<QHBoxLayout *>(layout)->addStretch();
+    std::vector<QRgb> colors;
+    for (const auto &name : state->recent.mid(0, 16))
+        colors.push_back(ops::parseColor(name));
+    recent->setColors(colors);
+    recent->setVisible(!colors.empty());
+    saveRecent->setVisible(!colors.empty());
+    recentHint->setVisible(colors.empty());
 }
 void ColorPanel::pull() {
     updating = true;
@@ -532,7 +674,7 @@ void ColorPanel::pull() {
     fg->setIcon(swatchIcon(c, 30));
     bg->setIcon(swatchIcon(state->background, 22));
     if (!hex->hasFocus())
-        hex->setText(qAlpha(c) == 255 ? QColor::fromRgba(c).name(QColor::HexRgb).toUpper() : ops::colorName(c));
+        hex->setText(hexColour(c));
     // Keep the hue when the colour is grey so dragging saturation is stable.
     if (model->currentIndex() == 0) {
         const auto h = ops::toHsv(c);
@@ -577,18 +719,88 @@ void ColorPanel::push(QRgb c) {
     state->touch();
 }
 
+namespace {
+class HistoryDelegate : public QStyledItemDelegate {
+    QListWidget *list;
+
+  public:
+    explicit HistoryDelegate(QListWidget *view) : QStyledItemDelegate(view), list(view) {}
+    QSize sizeHint(const QStyleOptionViewItem &option, const QModelIndex &) const override {
+        return {1, std::max(ui::RowHeight, option.fontMetrics.height() + ui::SpaceL)};
+    }
+    void paint(QPainter *p, const QStyleOptionViewItem &option, const QModelIndex &index) const override {
+        QStyleOptionViewItem row(option);
+        initStyleOption(&row, index);
+        const auto title = row.text;
+        row.text.clear();
+        list->style()->drawControl(QStyle::CE_ItemViewItem, &row, p, list);
+        const auto &t = ui::current();
+        const bool selected = row.state.testFlag(QStyle::State_Selected);
+        const bool future = index.row() > list->currentRow();
+        const auto ink = selected ? t.selectionText : future ? t.disabled : t.text;
+        const auto quiet = selected ? t.selectionText : future ? t.disabled : t.muted;
+        auto area = row.rect.adjusted(ui::SpaceL, 0, -ui::SpaceL, 0);
+        p->save();
+        if (selected)
+            p->fillRect(QRect(row.rect.topLeft(), QSize(ui::SpaceXS, row.rect.height())), t.accent);
+        p->setFont(ui::font(ui::Type::Caption));
+        p->setPen(quiet);
+        const int digits = std::max(2, int(QString::number(list->count() - 1).size()));
+        const int gutter = p->fontMetrics().horizontalAdvance(QString(digits, '0'));
+        p->drawText(area.left(), area.top(), gutter, area.height(), Qt::AlignVCenter | Qt::AlignRight,
+                    QString::number(index.row()));
+        area.setLeft(area.left() + gutter + ui::SpaceXL);
+        const auto marker = index.data(Qt::UserRole).toString();
+        if (!marker.isEmpty()) {
+            p->setPen(selected ? t.selectionText : t.success);
+            p->drawText(area, Qt::AlignVCenter | Qt::AlignRight, marker);
+            area.setRight(area.right() - p->fontMetrics().horizontalAdvance(marker) - ui::SpaceL);
+        }
+        p->setFont(row.font);
+        p->setPen(ink);
+        p->drawText(area, Qt::AlignVCenter | Qt::AlignLeft, row.fontMetrics.elidedText(title, Qt::ElideRight, area.width()));
+        p->restore();
+    }
+};
+} // namespace
 HistoryPanel::HistoryPanel(DocumentSession *s, QWidget *parent) : QWidget(parent), session(s) {
-    auto v = new QVBoxLayout(this);
-    v->setContentsMargins(6, 6, 6, 6);
+    // Keep the dock's size hints stable when switching between a texture and Welcome.
+    pages = new QStackedLayout(this);
+    pages->addWidget(ui::emptyState("Open a texture to see its history"));
+    auto history = new QWidget;
+    pages->addWidget(history);
+    auto v = new QVBoxLayout(history);
+    v->setContentsMargins(ui::SpaceM, ui::SpaceM, ui::SpaceM, ui::SpaceM);
+    v->setSpacing(ui::SpaceS);
+    auto header = new QHBoxLayout;
+    position = ui::hint({});
+    position->setObjectName("historyPosition");
+    position->setWordWrap(false);
+    header->addWidget(position, 1);
+    goToSaved = new QPushButton;
+    goToSaved->setObjectName("historyGoToSaved");
+    header->addWidget(goToSaved);
+    v->addLayout(header);
     list = new QListWidget;
     list->setObjectName("historyList");
+    list->setAccessibleName("Edit history");
+    list->setItemDelegate(new HistoryDelegate(list));
+    list->setUniformItemSizes(true);
+    list->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     list->setToolTip("Click a step to undo or redo to it");
-    v->addWidget(list);
+    v->addWidget(list, 1);
+    connect(goToSaved, &QPushButton::clicked, this, [this] {
+        if (!document || document->strokeOpen())
+            return;
+        if (const auto step = document->savedHistoryCursor())
+            session->jump(document, *step);
+    });
     connect(list, &QListWidget::currentRowChanged, this, [this](int row) {
         if (updating || !document || row < 0)
             return;
         session->jump(document, row); // row 0 = original, row n = after n steps
     });
+    refresh();
 }
 void HistoryPanel::setDocument(const std::shared_ptr<Document> &doc) {
     document = doc;
@@ -598,39 +810,47 @@ void HistoryPanel::refresh() {
     Shown now;
     if (document) {
         now = {document->instanceId(), document->changeSerial(), document->historyOperations(),
-               document->historyCursor(), ui::current().disabled.rgba(),
-               palette().color(QPalette::Text).rgba()};
+               document->historyCursor(), document->savedHistoryCursor().value_or(-1),
+               !document->revision().exists && !document->editableRevision().exists};
         // Edits that are not history steps (an open stroke) still bump the serial; the rows
         // only depend on the history, so an identical snapshot needs no work at all.
         if (now == shown && list->count() == now.count + 1)
             return;
     }
     updating = true;
+    pages->setCurrentIndex(document ? 1 : 0);
     QStringList labels;
     if (document) {
-        labels.append("◇ Start of history");
+        position->setText(QString("Step %1 of %2").arg(now.cursor).arg(now.count));
+        goToSaved->setText(now.original && now.saved >= 0 ? "Go to original" : "Go to saved");
+        goToSaved->setEnabled(now.saved >= 0 && now.saved != now.cursor);
+        goToSaved->setToolTip(now.saved < 0 ? "No saved step is available in this history."
+                                : now.saved == now.cursor ? "You’re already at this step."
+                                : QString("Go to step %1. Later edits stay available in Redo.").arg(now.saved));
+        labels.append("Start of history");
         labels += document->historyLabels();
     }
-    bool same = list->count() == labels.size();
-    for (int i = 0; same && i < labels.size(); ++i)
-        same = list->item(i)->text() == labels[i];
-    if (!same) { // rebuild only when entries changed (never inside our own signal)
-        list->clear();
-        list->addItems(labels);
+    while (list->count() > labels.size())
+        delete list->takeItem(list->count() - 1);
+    for (int i = 0; i < labels.size(); ++i) {
+        const QString marker = i == now.saved ? (now.original ? "Original" : "Saved") : "";
+        if (i == list->count())
+            list->addItem(labels[i]);
+        else if (list->item(i)->text() == labels[i] && i != shown.saved && i != now.saved)
+            continue;
+        auto item = list->item(i);
+        item->setText(labels[i]);
+        item->setData(Qt::UserRole, marker);
+        auto description = QString("Step %1 · %2").arg(i).arg(labels[i]);
+        if (!marker.isEmpty())
+            description += " · " + marker;
+        item->setData(Qt::AccessibleTextRole, description);
+        item->setToolTip(description);
     }
-    if (document) {
-        // Row i is dimmed while it lies beyond the cursor. Recolour everything after a rebuild,
-        // another document or a theme change; otherwise only the rows the cursor crossed.
-        const bool all = !same || now.instance != shown.instance || now.disabled != shown.disabled ||
-                         now.text != shown.text || shown.cursor < 0;
-        const int from = all ? 0 : std::min(shown.cursor, now.cursor) + 1,
-                  to = all ? list->count() - 1 : std::max(shown.cursor, now.cursor);
-        for (int i = from; i <= to && i < list->count(); ++i)
-            list->item(i)->setForeground(i > now.cursor ? ui::current().disabled
-                                                         : palette().color(QPalette::Text));
-        if (list->currentRow() != now.cursor)
-            list->setCurrentRow(now.cursor);
-    }
+    if (document && list->currentRow() != now.cursor)
+        list->setCurrentRow(now.cursor);
+    if (now.cursor != shown.cursor || now.count != shown.count)
+        list->viewport()->update();
     shown = now;
     updating = false;
 }

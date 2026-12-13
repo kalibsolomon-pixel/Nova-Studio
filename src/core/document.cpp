@@ -5,7 +5,6 @@
 #include <QBuffer>
 #include <QCryptographicHash>
 #include <QFileInfo>
-#include <QImageReader>
 #include <QFile>
 #include <QSet>
 #include <QJsonDocument>
@@ -108,18 +107,9 @@ std::shared_ptr<Document> Document::fromBaseline(const QString &target, const QB
             return reject("Invalid baseline texture metadata JSON");
         metadata = json.object();
     }
-    // Check dimensions and decoded allocation before Qt decompresses the texture.
-    QByteArray bytes = png;
-    QBuffer buffer(&bytes);
-    buffer.open(QIODevice::ReadOnly);
-    QImageReader reader(&buffer, "PNG");
-    const auto size = reader.size();
-    if (!size.isValid() || size.width() > 32768 || size.height() > 32768 ||
-        qint64(size.width()) * size.height() * 4 > PixelLimit)
-        return reject("Baseline texture exceeds decoded image limits");
-    const auto pixels = reader.read().convertToFormat(QImage::Format_RGBA8888);
+    const auto pixels = decodeMinecraftSheet(png, error);
     if (pixels.isNull())
-        return reject("Baseline texture is not a readable PNG");
+        return {};
     std::shared_ptr<Document> doc;
     if (metadata.contains("animation")) {
         // Both outputs are created together by the journaled pair export; neither may exist.

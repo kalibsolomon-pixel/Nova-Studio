@@ -14,15 +14,20 @@ enum class AssetType {
     ItemDefinition,
     Texture,
     AnimatedTexture,
-    ModelTexturePair
+    ModelTexturePair,
+    BlockSet,
+    ItemSet
 };
 enum class ModelTemplate { Cube, Cuboid, Cross, FlatItem, LayeredItem, MultiElement };
 QJsonObject modelTemplate(ModelTemplate type, const QString &texture);
 struct CreationRequest {
     AssetType type = AssetType::BlockModel;
     ModelTemplate shape = ModelTemplate::Cube;
+    // Sets use the block/item ID. An empty texture generates a matching PNG,
+    // otherwise the model references the supplied texture without touching it.
     QString id, texture, version = "26.1";
     int textureSize = 16;
+    QImage artwork; // optional reviewed pixels for the new texture of a linked set
 };
 struct CreationFile {
     QString relative;

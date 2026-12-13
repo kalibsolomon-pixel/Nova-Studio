@@ -60,13 +60,15 @@ class Window : public QMainWindow {
     void showMcpAccess(int page = 0); // 0 Access, 1 Agent Setup
     void ensureMcpService();
     void createMcpAccessDialog(int page);
-    void showAgentSession();
+    void showAgentSession(const QString &textureFolder = {});
+    QWidget *agentPackActions(QWidget *parent);
     void endAgentSessionForProjectChange();
     // ---- Agent Changes: changeset review queue for MCP and ACP edits (agent_changes.cpp) ----
     mcp::ChangesetQueue *changesets = nullptr;
     std::shared_ptr<mcp::ProjectChangesetStore> changesetStore;
     QDockWidget *changesDock = nullptr;
     void buildAgentChanges(QMenu *view);
+    void showAgentChanges(QDialog *dialog, const QString &name, const std::function<void()> &returnToEditor);
     void trackAgentChange(const mcp::Snapshot &snapshot, const mcp::Request &request,
                           std::function<QJsonObject()> &commit);
     struct Comparison {
@@ -119,12 +121,26 @@ class Window : public QMainWindow {
     void watchScreens();
     QAction *themeAction = nullptr;
     QMenu *recentMenu = nullptr;
+    QAction *manageRecentAction = nullptr;
     void updateRecent();
+    void manageRecent(QString missing = {});
     bool confirmClose(Canvas *canvas);
     void openModelAsset(const QString &asset);
     void showModelDocument(const std::shared_ptr<mc::ModelEdit> &doc, bool activate = true);
     void updateModelTabs();
     QString tabPath(QWidget *page) const;
+    bool tabDirty(QWidget *page) const;
+    struct ClosedTab {
+        QString path;
+        int position;
+        bool model, vanilla;
+    };
+    QList<ClosedTab> closedTabs;
+    QAction *reopenTabAction = nullptr;
+    bool hasSavedSource(const ClosedTab &tab) const;
+    void rememberClosedTab(int index);
+    void reopenClosedTab();
+    void updateClosedTabs();
     void removeDocumentTab(int index);
     void resetWorkspace();
     void keepOnScreen();
@@ -135,10 +151,11 @@ class Window : public QMainWindow {
     Metrics metrics;
     Index collection;
     quint64 collectionSerial = 0; // bumped whenever `collection` is replaced
-    QStringList searchAssets, searchAssetsLower; // Ctrl+K asset candidates for searchAssetsSerial
-    quint64 searchAssetsSerial = 0;
-    bool searchAssetsBuilt = false;
+    QStringList searchAssets, searchAssetsLower;
+    int searchGeneration = -1;
+    qsizetype searchVanillaStart = -1;
     Navigation nav;
+    std::optional<Navigation> beforeAssetSearch;
     // ---- Vanilla baseline (baseline_ui.cpp, docs/vanilla-baseline/DESIGN.md) ----
     // `collection` and workspaceIndex() stay project-only (MCP, search, validation, batch);
     // the asset browser alone shows browserIndex() = workspaceIndex() merged over the baseline.
@@ -178,7 +195,7 @@ class Window : public QMainWindow {
     bool baselineCandidate(const QString &path) const;
     QString baselineOrigin(const Document &doc) const;
     bool baselineBacked(const Document &doc) const;
-    bool openBaselineTexture(const QString &relative, bool activate = true);
+    bool openBaselineTexture(const QString &relative, bool activate = true, int position = -1);
     bool prepareAssetFolder(const std::shared_ptr<Document> &doc);
     void baselineSaved(const std::shared_ptr<Document> &doc);
     QString baselineSelection() const;
@@ -192,6 +209,9 @@ class Window : public QMainWindow {
     void manageBaselines();
     void offerResetRecovery(const QStringList &interrupted);
     QLineEdit *pathText, *search;
+    QComboBox *categories;
+    QToolButton *assetParent, *previousAssetMatch, *nextAssetMatch;
+    QLabel *treeEmpty, *gridEmpty;
     QLabel *breadcrumb, *properties;
     AssetModel *model;
     QSortFilterProxyModel *proxy;
@@ -214,8 +234,9 @@ class Window : public QMainWindow {
     QStringList unsavedMinecraftOutputs();
     void buildResourceTools(QMenu *view);
     void showProblems(bool validate);
-    void openProblemAsset(const QString &path);
-    void createResourceAsset();
+    void openProblemAsset(const QString &path, int line = 0, const QString &message = {});
+    bool createResourceAsset(const QString &sourceTexture = {}, const QImage &artwork = {},
+                             const std::function<bool()> &canCreate = {});
     void modelBatch();
     void migratePackVersion();
     void paletteHarmonizer();
@@ -265,12 +286,12 @@ class Window : public QMainWindow {
     void copySelection(bool cut);
     void paste(bool asLayer);
     void duplicateSelection();
-    void commandPalette(); // Phase 4-G application search (search.cpp)
+    void commandPalette(bool openTabs = false);
   public:
     SearchIndex searchIndex(); // built from the live menus each time Search opens
   private:
     void canvasMenu(QPoint global);
-    void batchDialog();
+    void batchDialog(const ops::Spec &initial = {});
     void shapeParameters();
     void stampLibrary();
     void updateLayouts();
@@ -280,6 +301,7 @@ class Window : public QMainWindow {
     Canvas *current() const;
     void indexProject();
     void setDirectory(QString directory);
+    void updateAssetEmptyStates();
     void setMode(bool grid);
     void syncSelection(const QModelIndex &index);
     void openAsset(const QModelIndex &index);
@@ -321,6 +343,8 @@ class Window : public QMainWindow {
     QActionGroup *presetGroup = nullptr;
     QToolButton *activityButton = nullptr;
     QMenu *activityMenu = nullptr;
+    class ActivityDialog;
+    QPointer<ActivityDialog> activityDialog;
     QStringList activity;
     int unseenActivity = 0;
     QMenu *panelsMenu = nullptr;
@@ -338,6 +362,8 @@ class Window : public QMainWindow {
     void zoomCanvas(int direction); // 1 in, -1 out, 0 fit, 2 actual pixels
     void preferencesDialog(const QString &focus = {}); // focus: object name of a control to select
     void shortcutsDialog();
+    void showActivity(const QString &entry = {});
+    void clearActivity();
     void recordActivity(const QString &message);
     void refreshThemeIcons();
     friend class EditorTestAccess;

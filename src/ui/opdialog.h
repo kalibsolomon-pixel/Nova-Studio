@@ -51,7 +51,7 @@ class OperationDialog : public QDialog {
     QLabel *before, *after, *info, *scope;
     QProgressBar *busy;
     QCheckBox *previewToggle;
-    QPushButton *applyButton;
+    QPushButton *applyButton, *batchButton;
     QTimer *debounce;
     std::shared_ptr<std::atomic_bool> cancel;
     quint64 generation = 0, readyGeneration = 0;
@@ -72,6 +72,8 @@ class OperationDialog : public QDialog {
                     PresetStore *presets, std::vector<QRgb> palette, const QStringList &ids,
                     std::function<QString()> paletteText, QWidget *parent = nullptr);
     ~OperationDialog() override;
+    static constexpr int UseInBatch = QDialog::Accepted + 1;
+    void offerBatch();
     bool applyOperation(QString *error);
     void setSelectedLayers(const QVector<QUuid> &ids, bool selectScope = false);
     ParamEditor *parameters() const { return editor; }

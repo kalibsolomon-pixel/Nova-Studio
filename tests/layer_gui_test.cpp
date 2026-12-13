@@ -62,16 +62,25 @@ class LayerGuiTests : public QObject {
         click(window, "addLayer");
         QCOMPARE(list->count(), 2);
         auto ink = doc->activeLayer();
+        QCOMPARE(list->selectedItems(), QList<QListWidgetItem *>{list->currentItem()});
+        QCOMPARE(list->currentItem()->data(Qt::UserRole).toUuid(), ink);
+        QVERIFY(!list->currentItem()->icon().isNull());
+        const auto blank = list->currentItem()->icon().cacheKey();
+        const auto background = list->item(1)->icon().cacheKey();
         list->currentItem()->setText("Highlights");
         QCOMPARE(doc->layers()[1].name, QString("Highlights"));
+        QCOMPARE(list->currentItem()->icon().cacheKey(), blank);
         // Eraser and pencil use the selected layer through the same document command.
         canvas->document->draw({4, 4}, {10, 10}, qRgba(240, 150, 90, 255));
         canvas->document->finish();
         canvas->changed();
         QCOMPARE(doc->layers()[0].pixels.pixel(5, 5), QRgb(0));
+        QVERIFY(list->currentItem()->icon().cacheKey() != blank);
+        QCOMPARE(list->item(1)->icon().cacheKey(), background);
         capture(window, "layers-01-visible");
         list->currentItem()->setCheckState(Qt::Unchecked);
         QCOMPARE(doc->layers()[1].visible, false);
+        QVERIFY(list->currentItem()->data(Qt::AccessibleDescriptionRole).toString().contains("Hidden"));
         auto hiddenPixels = doc->layers()[1].pixels;
         QTest::mouseClick(canvas, Qt::LeftButton, Qt::NoModifier, point);
         QCOMPARE(doc->layers()[1].pixels, hiddenPixels);
@@ -80,6 +89,9 @@ class LayerGuiTests : public QObject {
         auto opacity = window.findChild<QSpinBox *>("layerOpacity");
         opacity->setValue(128);
         QCOMPARE(doc->layers()[1].opacity, 128);
+        QCOMPARE(list->currentItem()->text(), "Highlights");
+        QCOMPARE(list->currentItem()->data(Qt::AccessibleDescriptionRole).toString(), "Visible · 50% opacity");
+        capture(*list->parentWidget(), "layers-panel");
         capture(window, "layers-03-opacity");
         click(window, "lowerLayer");
         QCOMPARE(doc->layers()[0].id, ink);
@@ -87,6 +99,7 @@ class LayerGuiTests : public QObject {
         click(window, "raiseLayer");
         click(window, "duplicateLayer");
         QCOMPARE(doc->layers().size(), size_t(3));
+        QCOMPARE(list->selectedItems(), QList<QListWidgetItem *>{list->currentItem()});
         auto duplicate = doc->activeLayer();
         click(window, "deleteLayer");
         QCOMPARE(doc->layers().size(), size_t(2));
@@ -97,6 +110,7 @@ class LayerGuiTests : public QObject {
         QTest::keyClick(canvas, Qt::Key_Z, Qt::ControlModifier);
         QCOMPARE(doc->layers().size(), size_t(3));
         QCOMPARE(doc->activeLayer(), duplicate);
+        QCOMPARE(list->selectedItems(), QList<QListWidgetItem *>{list->currentItem()});
         window.activateWindow();
         QVERIFY(QTest::qWaitForWindowActive(&window));
         QTest::keyClick(canvas, Qt::Key_Y, Qt::ControlModifier);

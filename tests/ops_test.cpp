@@ -103,6 +103,36 @@ class OpsTests : public QObject {
         PaletteStore invalid;
         QVERIFY(!invalid.save(&error));
     }
+    void paletteConflictsAndFailedLoadsPreserveTheLibrary() {
+        QTemporaryDir tmp;
+        const auto path = tmp.filePath("palettes.json");
+        PaletteStore first(path), second(path);
+        QString error;
+        QVERIFY(first.load(&error));
+        QVERIFY(second.load(&error));
+        first.palettes.push_back({"Sea", {qRgb(5, 80, 253)}});
+        QVERIFY(first.save(&error));
+        QVERIFY(!second.save(&error));
+        QVERIFY(second.load(&error));
+        first.palettes[0].colors.push_back(qRgba(4, 5, 6, 7));
+        QVERIFY(first.save(&error));
+        QVERIFY(!second.save(&error));
+        QVERIFY(second.load(&error));
+        QCOMPARE(second.palettes[0].colors, first.palettes[0].colors);
+        QFile file(path);
+        QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        const QByteArray invalid = R"({"schema":1,"palettes":[{"name":"Sea","colors":["oops"]}]})";
+        QCOMPARE(file.write(invalid), invalid.size());
+        file.close();
+        QVERIFY(!second.load(&error));
+        QCOMPARE(second.palettes[0].colors, first.palettes[0].colors);
+        QVERIFY(!second.save(&error));
+        PaletteStore fresh(path);
+        QVERIFY(!fresh.load(&error));
+        QVERIFY(!fresh.save(&error));
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        QCOMPARE(file.readAll(), invalid);
+    }
     void colorModelsRoundTrip() {
         for (int r = 0; r < 256; r += 17)
             for (int g = 0; g < 256; g += 17)
@@ -798,6 +828,8 @@ class OpsTests : public QObject {
         QCOMPARE(reloaded.palettes[0].colors, p.colors);
         QVERIFY(reloaded.all().size() == builtInPalettes().size() + 1);
         QCOMPARE(reloaded.uniqueName("Test"), QString("Test 2"));
+        reloaded.palettes.push_back({"Palette", {}});
+        QCOMPARE(reloaded.uniqueName("   "), QString("Palette 2"));
     }
 };
 QTEST_GUILESS_MAIN(OpsTests)

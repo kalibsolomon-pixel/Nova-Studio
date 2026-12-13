@@ -128,7 +128,8 @@ look, add a role to `styleSheet()` and document it here.
 
 With no pack and no document, the welcome screen offers Create, Open and Recent packs.
 Up to four recent packs show their folder name and full-path tooltip in a native,
-keyboard-activated list. View all retains the existing Recent Projects menu.
+keyboard-activated list. View all opens the same manager as File › Recent Projects ›
+Manage Recent Packs. Undo in that dialog changes only the list.
 Command search labels these entries by pack name and still matches their full paths.
 Editing docks and toolbars, including the path/workspace command bar, are hidden.
 The menu bar and keyboard commands remain available. Their packed layout is retained separately and

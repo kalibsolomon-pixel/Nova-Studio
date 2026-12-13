@@ -319,6 +319,7 @@ class Document {
     const RasterLayer *layer(QUuid id) const;
     QStringList historyLabels() const;
     int historyCursor() const { return cursor; }
+    std::optional<int> savedHistoryCursor() const { return saved; }
     void jumpHistory(int target);
     bool saveNative(const QString &project, QString *error = nullptr);
     bool loadNative(const QString &project, QString *error = nullptr);

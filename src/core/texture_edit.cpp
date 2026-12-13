@@ -2,8 +2,12 @@
 #include "texture_edit.h"
 #include "imageops.h"
 #include "palette_harmonizer.h"
+#include <QBuffer>
+#include <QImageReader>
 #include <QJsonArray>
+#include <QtEndian>
 #include <algorithm>
+#include <cstring>
 #include <vector>
 
 namespace nova::texture {
@@ -104,6 +108,7 @@ bool list(const QJsonObject &args, const char *key, int minimum, int maximum, QJ
 
 struct PutPixels {
     QRect rect;
+    QImage png;
     std::vector<QRgb> palette;
     std::vector<qint8> indices; // row-major over rect; -1 keeps the pixel
     bool over = false;
@@ -112,10 +117,20 @@ Failure decode(const QJsonObject &args, QSize canvas, PutPixels *out) {
     Failure failure;
     QJsonArray palette, rows;
     QString mode;
-    if (!rectangle(args, canvas, {}, &out->rect, &failure) || !list(args, "palette", 1, MaxPalette, &palette, &failure) ||
-        !list(args, "rows", 1, MaxSide, &rows, &failure) || !choice(args, "mode", {"replace", "over"}, &mode, &failure))
+    if (!rectangle(args, canvas, {}, &out->rect, &failure) || !choice(args, "mode", {"replace", "over"}, &mode, &failure))
         return failure;
     out->over = mode == "over";
+    if (args.contains("pngBase64")) {
+        if (args.contains("palette") || args.contains("rows"))
+            return fail("/pngBase64", "Supply either pngBase64 or palette and rows.");
+        if (const auto error = decodePng(args["pngBase64"].toString(), out->png); !error.ok())
+            return error;
+        if (out->png.size() != out->rect.size())
+            return fail("/pngBase64", "PNG dimensions must match width and height.");
+        return {};
+    }
+    if (!list(args, "palette", 1, MaxPalette, &palette, &failure) || !list(args, "rows", 1, MaxSide, &rows, &failure))
+        return failure;
     for (qsizetype i = 0; i < palette.size(); ++i) {
         QRgb rgba = 0;
         if (!color(palette[i], QString("/palette/%1").arg(i), &rgba, nullptr, &failure))
@@ -304,6 +319,49 @@ bool parseColor(const QString &text, QRgb *color, bool *withAlpha) {
         *withAlpha = text.size() == 9;
     return true;
 }
+Failure decodePng(const QString &encoded, QImage &result) {
+    if (encoded.size() > 61440)
+        return fail("/pngBase64", "The PNG exceeds the 61,440 character limit.");
+    auto decoded = QByteArray::fromBase64Encoding(encoded.toLatin1(),
+                                                   QByteArray::AbortOnBase64DecodingErrors);
+    if (!decoded || !decoded.decoded.startsWith("\x89PNG\r\n\x1a\n"))
+        return fail("/pngBase64", "Expected a base64 PNG without a data URL in /pngBase64.");
+    // Qt may decode only the first frame of an APNG. Reject it explicitly.
+    const auto &bytes = decoded.decoded;
+    bool complete = false;
+    for (qsizetype pos = 8; pos + 12 <= bytes.size();) {
+        const auto length = qFromBigEndian<quint32>(bytes.constData() + pos);
+        if (length > quint32(bytes.size() - pos - 12))
+            return fail("/pngBase64", "Incomplete PNG in /pngBase64.");
+        const auto type = QByteArrayView(bytes).sliced(pos + 4, 4);
+        if (type == "acTL")
+            return fail("/pngBase64", "Use a static PNG for /pngBase64.");
+        pos += 12 + length;
+        if (type == "IEND") {
+            complete = length == 0 && pos == bytes.size();
+            break;
+        }
+    }
+    if (!complete)
+        return fail("/pngBase64", "Supply a single complete PNG in /pngBase64.");
+    QBuffer input(&decoded.decoded);
+    input.open(QIODevice::ReadOnly);
+    QImageReader reader(&input, "PNG");
+    reader.setAutoDetectImageFormat(false);
+    const auto size = reader.size();
+    if (size.isEmpty() || size.width() > MaxSide || size.height() > MaxSide)
+        return fail("/pngBase64", "The image in /pngBase64 must be at most 256 by 256 pixels.");
+    const auto pixels = reader.read().convertToFormat(QImage::Format_RGBA8888);
+    if (pixels.isNull() || pixels.size() != size)
+        return fail("/pngBase64", "Could not decode /pngBase64 as a PNG.");
+    // Retain only pixel data, excluding arbitrary embedded text and profiles.
+    result = QImage(size, QImage::Format_RGBA8888);
+    if (result.isNull())
+        return fail("/pngBase64", "Could not allocate the texture.");
+    for (int y = 0; y < size.height(); ++y)
+        std::memcpy(result.scanLine(y), pixels.constScanLine(y), size.width() * 4);
+    return {};
+}
 bool compactCommand(const QString &command) {
     return command == "put_pixels" || command == "palette_remap" || command == "gradient_map" ||
            command == "harmonize_palette" || command == "erase";
@@ -349,10 +407,16 @@ Failure apply(const QString &command, const QJsonObject &args, const QImage &lay
             return failure;
         const int width = edit.rect.width();
         const auto processed = mapRegion(source, edit.rect, [&](QRgb before, int x, int y) {
-            const int index = edit.indices[size_t(qint64(y - edit.rect.top()) * width + (x - edit.rect.left()))];
-            if (index < 0)
-                return before;
-            const QRgb color = edit.palette[size_t(index)];
+            const int u = x - edit.rect.left(), v = y - edit.rect.top();
+            QRgb color;
+            if (!edit.png.isNull())
+                color = edit.png.pixel(u, v);
+            else {
+                const int index = edit.indices[size_t(v * width + u)];
+                if (index < 0)
+                    return before;
+                color = edit.palette[size_t(index)];
+            }
             return edit.over ? ops::blend(before, color, 255) : stored(color);
         });
         *out = mixed(source, processed, selection, edit.rect);

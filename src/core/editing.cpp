@@ -778,8 +778,9 @@ QStringList Document::historyLabels() const {
     return out;
 }
 void Document::jumpHistory(int target) {
-    target = std::clamp(target, 0, int(history.size()));
     finish();
+    // Finishing a stroke after undo replaces the redo branch and can shrink the range.
+    target = std::clamp(target, 0, int(history.size()));
     while (cursor > target)
         undo();
     while (cursor < target)

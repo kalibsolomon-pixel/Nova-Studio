@@ -52,10 +52,15 @@ void Window::openOperation(const QStringList &ids, const QJsonObject &params) {
         dialog.parameters()->setParams(params);
         emit dialog.parameters()->edited();
     }
-    if (dialog.exec() == QDialog::Accepted)
+    if (!project.isEmpty() && !collection.files.isEmpty())
+        dialog.offerBatch();
+    const auto action = dialog.exec();
+    if (action == QDialog::Accepted)
         rememberEffect({dialog.parameters()->operation(), dialog.parameters()->params()});
     canvas->clearExternalPreview();
     refresh();
+    if (action == OperationDialog::UseInBatch)
+        batchDialog({dialog.parameters()->operation(), dialog.parameters()->params()});
 }
 void Window::rememberEffect(const ops::Spec &spec) {
     const auto op = ops::find(spec.id);
@@ -191,7 +196,7 @@ void Window::duplicateSelection() {
     if (!session.addLayer(doc, "Selection copy", doc->selectedPixels(doc->activeLayer()), {}, &error))
         statusBar()->showMessage(error, 5000);
 }
-void Window::batchDialog() {
+void Window::batchDialog(const ops::Spec &initial) {
     if (project.isEmpty()) {
         statusBar()->showMessage("Open a resource pack to batch process its textures", 5000);
         return;
@@ -201,6 +206,14 @@ void Window::batchDialog() {
     context.files = collection.files;
     context.selected = nav.selected.endsWith(".png", Qt::CaseInsensitive) ? nav.selected : QString();
     context.directory = nav.directory;
+    if (const auto op = ops::find(initial.id); op && current()) {
+        const auto relative = QDir(project).relativeFilePath(current()->document->path);
+        if (collection.records.contains(relative))
+            context.directory = QFileInfo(relative).path();
+        context.selected.clear();
+    } else if (!nav.selected.isEmpty() && collection.directories.contains(nav.selected)) {
+        context.directory = nav.selected;
+    }
     context.query = nav.query;
     context.presets = &presets;
     context.palette = colorPanel->activePalette();
@@ -213,6 +226,8 @@ void Window::batchDialog() {
         return open;
     };
     BatchDialog dialog(context, this);
+    if (const auto op = ops::find(initial.id))
+        dialog.setPipeline({op->name, {initial}});
     connect(&dialog, &BatchDialog::finished, this, [this](const batch::Report &report) {
         statusBar()->showMessage(QString("Batch finished: %1 done, %2 failed").arg(report.done).arg(report.failed), 8000);
     });
@@ -290,9 +305,11 @@ void Window::buildEditor(QMenu *view) {
     const auto dir = QFileInfo(settings.fileName()).absolutePath();
     palettes = PaletteStore(dir + "/palettes.json");
     presets = PresetStore(dir + "/presets.json");
-    QString loadError;
-    if (!palettes.load(&loadError) || !presets.load(&loadError))
-        statusBar()->showMessage(loadError, 8000);
+    QString paletteError, presetError;
+    palettes.load(&paletteError);
+    presets.load(&presetError);
+    if (!paletteError.isEmpty() || !presetError.isEmpty())
+        statusBar()->showMessage((paletteError + " " + presetError).trimmed(), 8000);
     // Restore tool settings (colours, brushes, matching options).
     toolState.recent = preferences.recentColors;
     if (!preferences.toolState.isEmpty()) {
@@ -338,11 +355,19 @@ void Window::buildEditor(QMenu *view) {
     // The active tool's hint stays in the status bar (temporary messages cover it briefly).
     auto toolHint = ui::hint({});
     toolHint->setObjectName("statusToolHint");
+    // A wrapping label with an ignored width can reserve dozens of lines while
+    // the window is being sized. The status bar should always stay one row tall.
+    toolHint->setWordWrap(false);
     toolHint->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
     statusBar()->addWidget(toolHint, 1);
+    // The startup message can arrive before the status bar is shown, when Qt
+    // doesn't yet see the hint as a visible widget to hide.
+    connect(statusBar(), &QStatusBar::messageChanged, toolHint,
+            [toolHint](const QString &message) { toolHint->setVisible(message.isEmpty()); });
     auto showToolHint = [toolHint](Tool t) {
         const auto &info = toolInfo(t);
         toolHint->setText(QString("%1 (%2) · %3").arg(info.name, info.shortcut, info.tip));
+        toolHint->setToolTip(toolHint->text());
     };
     showToolHint(toolState.tool);
     connect(&toolState, &ToolState::toolChanged, toolHint, showToolHint);
@@ -590,21 +615,7 @@ void Window::buildEditor(QMenu *view) {
     // Layer commands (formerly only panel buttons) followed by layer transforms.
     auto transform = menuBar()->addMenu("&Layer");
     transform->setObjectName("menu-Transform");
-    add(transform, "New Layer", "layerAdd", "Ctrl+Shift+N", [this] { layersPanel->addLayer(); });
-    add(transform, "Duplicate Layer", "layerDuplicate", {}, [this] { layersPanel->duplicateLayer(); });
-    add(transform, "Delete Layer", "layerDelete", {}, [this] { layersPanel->deleteLayer(); });
-    add(transform, "Rename Layer", "layerRename", {}, [this] {
-        layersDock->show();
-        layersDock->raise();
-        layersPanel->renameLayer();
-    });
-    add(transform, "Raise Layer", "layerRaise", "Ctrl+]", [this] { layersPanel->raiseLayer(); });
-    add(transform, "Lower Layer", "layerLower", "Ctrl+[", [this] { layersPanel->lowerLayer(); });
-    transform->addSeparator();
-    add(transform, "Transform Selected Layers…", "layerTransformSelected", {}, [this] {
-        if (layersPanel->transformSelected)
-            layersPanel->transformSelected();
-    });
+    layersPanel->populateMenu(transform, layersDock);
     add(transform, "Flip Layer Horizontally", "layerFlipH", {}, [this] { layerOperation({"flip", {}}); });
     add(transform, "Flip Layer Vertically", "layerFlipV", {}, [this] { layerOperation({"flip", {{"direction", "Vertical"}}}); });
     add(transform, "Rotate Layer 90° Clockwise", "layerRotate90", {}, [this] { layerOperation({"rotate", {{"angle", 90.0}}}); });
@@ -637,15 +648,7 @@ void Window::buildEditor(QMenu *view) {
             auto a = shading->addAction(preset.name + " preset…");
             a->setObjectName("shadingPreset-" + preset.name);
             connect(a, &QAction::triggered, this, [this, preset] {
-                auto c = current();
-                if (!c)
-                    return;
-                OperationDialog dialog(&session, c->document, c, &presets, colorPanel->activePalette(),
-                                       {"directional_shading"}, [this] { return colorPanel->activePaletteText(); }, this);
-                dialog.parameters()->setParams(preset.params);
-                emit dialog.parameters()->edited();
-                dialog.exec();
-                c->clearExternalPreview();
+                openOperation({"directional_shading"}, preset.params);
             });
         }
     auto generate = operationMenu("&Generate", "Generate");

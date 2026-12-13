@@ -11,6 +11,8 @@
 #include <QFutureWatcher>
 #include <QJsonDocument>
 #include <QLocalSocket>
+#include <QListWidget>
+#include <QToolButton>
 #include <QMessageBox>
 #include <QPlainTextEdit>
 #include <QProcess>
@@ -645,6 +647,32 @@ class SaveDraftsTest : public QObject {
         QCOMPARE(partial["details"].toObject()["failed"].toArray().first().toObject()["path"].toString(), second);
         QCOMPARE(partial["details"].toObject()["atomic"].toBool(), false);
         QCOMPARE(partial["details"].toObject()["unsavedCount"].toInt(), 1);
+        auto access = window.findChild<QDialog *>("mcpAccessDialog");
+        auto review = access->findChild<QToolButton *>("mcpReviewToggle");
+        auto stages = access->findChild<QListWidget *>("mcpReviewStages");
+        auto detail = access->findChild<QLabel *>("mcpReviewStageDetail");
+        auto compare = access->findChild<QPushButton *>("mcpReviewCompare");
+        QVERIFY(review && stages && detail && compare);
+        review->setChecked(true);
+        QCOMPARE(stages->count(), 2);
+        QCOMPARE(stages->currentRow(), 0);
+        QVERIFY(stages->item(0)->text().startsWith("Draft kept"));
+        QVERIFY(stages->item(0)->text().contains(second));
+        QVERIFY(detail->text().contains("Unsaved changes"));
+        QVERIFY(!compare->isEnabled());
+        access->findChild<QPushButton *>("mcpReviewOpen")->click();
+        QCOMPARE(nova::EditorTestAccess::active(window), secondDoc);
+        stages->setCurrentRow(1);
+        QVERIFY(stages->item(1)->text().startsWith("Saved"));
+        QVERIFY(stages->item(1)->text().contains(plain));
+        QVERIFY(!compare->isEnabled());
+        auto issue = access->findChild<QPushButton *>("mcpReviewNextIssue");
+        QVERIFY(issue && issue->isVisible());
+        QCOMPARE(issue->text(), "Show issue");
+        issue->click();
+        QCOMPARE(stages->currentRow(), 0);
+        QVERIFY(detail->text().contains("Unsaved changes"));
+        QVERIFY(access->findChild<QLabel *>("mcpReviewState")->text().contains("1 saved · 1 not saved"));
         QCOMPARE(disk(root + '/' + plain).pixelColor(1, 1), QColor(Qt::darkRed));
         QCOMPARE(bytes(root + '/' + second), externalBytes);
         // Once the external change is undone, the preserved draft saves normally.
@@ -653,6 +681,12 @@ class SaveDraftsTest : public QObject {
         QTRY_VERIFY(nova::EditorTestAccess::indexReady(window));
         rows = listDrafts(34);
         QCOMPARE(payload(save(35, rows[second]["documentId"], rows[second]["revision"]))["status"].toString(), "saved");
+        QCOMPARE(stages->count(), 1);
+        QVERIFY(stages->item(0)->text().startsWith("Saved"));
+        QVERIFY(stages->item(0)->text().contains(second));
+        client.write(call(36, "nova.drafts.save_all", scope));
+        QCOMPARE(payload(receive(client))["status"].toString(), "nothing_to_save");
+        QCOMPARE(stages->count(), 0);
         QCOMPARE(disk(root + '/' + second), secondDoc->image.convertToFormat(QImage::Format_RGBA8888));
         QTRY_VERIFY(nova::EditorTestAccess::indexReady(window));
 

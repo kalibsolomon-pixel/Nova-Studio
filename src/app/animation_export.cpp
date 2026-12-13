@@ -116,12 +116,15 @@ bool known(const QString &file, const Revision &before, const Revision &after) {
     const auto current = Revision::read(file); return before.sameContent(current) || after.sameContent(current);
 }
 }
+bool validAnimationDestination(const QString &png) {
+    return textureFileName(QFileInfo(png).fileName()) && safePath(png) && safePath(png + ".mcmeta") &&
+           QFileInfo(QFileInfo(png).absolutePath()).isDir();
+}
 QString stageAnimationPair(const QString &requested, const QByteArray &pixels, const QByteArray &metadata,
                            const Revision &expectedPng, const Revision &expectedMeta, QString *error, const PairWriter &stagingWriter) {
     const auto png = QDir::fromNativeSeparators(QFileInfo(requested).absoluteFilePath());
     auto reject = [&](const QString &message) { fail(error, message); return QString{}; };
-    if (!textureFileName(QFileInfo(png).fileName()) || !safePath(png) || !safePath(png + ".mcmeta") ||
-        !QFileInfo(QFileInfo(png).absolutePath()).isDir() || pixels.isEmpty() || pixels.size() > PngLimit ||
+    if (!validAnimationDestination(png) || pixels.isEmpty() || pixels.size() > PngLimit ||
         metadata.isEmpty() || metadata.size() > MetadataLimit) return reject("Invalid paired-export destination or byte budget");
     QBuffer pngBuffer; pngBuffer.setData(pixels); pngBuffer.open(QIODevice::ReadOnly); QImageReader reader(&pngBuffer, "PNG");
     const auto dimensions = reader.size(); QJsonParseError parse; auto json = QJsonDocument::fromJson(metadata, &parse);
@@ -169,7 +172,14 @@ QString stageAnimationPair(const QString &requested, const QByteArray &pixels, c
 PairStatus inspectAnimationPair(const QString &journal) {
     Transaction tx; PairStatus status; status.journal = journal;
     status.valid = load(journal, &tx, &status.error); status.png = tx.png; status.state = tx.state;
-    status.complete = status.valid && (tx.state == "complete" || tx.state == "rolled_back"); return status;
+    status.complete = status.valid && (tx.state == "complete" || tx.state == "rolled_back");
+    if (status.valid) {
+        status.beforePng = tx.beforePng;
+        status.beforeMeta = tx.beforeMeta;
+        status.afterPng = tx.afterPng;
+        status.afterMeta = tx.afterMeta;
+    }
+    return status;
 }
 bool finishAnimationPair(const QString &journal, PairAction action, QString *error,
                          const std::function<bool()> &afterFirst) {

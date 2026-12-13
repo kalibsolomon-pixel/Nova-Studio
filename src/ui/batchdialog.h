@@ -41,17 +41,19 @@ class BatchDialog : public QDialog {
     bool planned = false, running = false;
     std::shared_ptr<std::atomic_bool> cancel;
     QFuture<batch::Report> job;
+    QFuture<batch::NativeReport> nativeJob;
     QComboBox *scope, *scopeValue, *presetBox;
-    QLabel *count, *summary, *status;
+    QLabel *count, *summary, *status, *legend;
     QListWidget *targets, *steps;
     ParamEditor *editor;
     QGridLayout *samples;
     QRadioButton *toDirectory, *inPlace;
     QLineEdit *directory, *pattern, *backup;
-    QCheckBox *overwrite;
+    QCheckBox *overwrite, *issuesOnly;
     QTreeWidget *results;
     QProgressBar *progress;
-    QPushButton *dryRun, *runButton, *cancelButton;
+    QPushButton *dryRun, *runButton, *cancelButton, *refreshPreview;
+    QList<QWidget *> settingsPanels;
     QStringList resolved;
     bool updating = false;
     // Native-aware mode (C8)
@@ -69,6 +71,9 @@ class BatchDialog : public QDialog {
     std::function<void()> showStepChrome; // empty state vs. editor and edit bar
     void stepEdited();
     void invalidate();
+    void clearSamples();
+    void setRunning(bool active);
+    void showReview(int ready, int conflicts, int invalid, const QString &details);
     void previewSamples();
     batch::Output output() const;
     void loadPresets();

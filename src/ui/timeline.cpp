@@ -6,7 +6,44 @@
 #include <algorithm>
 #include <array>
 namespace nova {
+QString animationDurationText(qint64 ticks) {
+    if (ticks < 20)
+        return QString::number(ticks * 50) + " ms";
+    return QString::number(double(ticks) / 20, 'f', ticks % 20 == 0 ? 0 : ticks % 2 == 0 ? 1 : 2) + " s";
+}
 namespace {
+// Keep the transport and frame groups intact. Compact the least frequent
+// commands first and allow scrolling once even the icons no longer fit.
+class TransportRow : public QScrollArea {
+  public:
+    QList<QToolButton *> frameButtons, extraButtons;
+    QToolButton *onion = nullptr;
+    void fit() {
+        auto layout = widget()->layout();
+        const auto style = [](const QList<QToolButton *> &buttons, Qt::ToolButtonStyle value) {
+            for (auto button : buttons)
+                button->setToolButtonStyle(value);
+        };
+        layout->setSpacing(ui::SpaceS);
+        onion->setToolButtonStyle(Qt::ToolButtonTextOnly);
+        style(frameButtons, Qt::ToolButtonTextBesideIcon);
+        style(extraButtons, Qt::ToolButtonTextBesideIcon);
+        if (layout->sizeHint().width() > viewport()->width())
+            style(extraButtons, Qt::ToolButtonIconOnly);
+        if (layout->sizeHint().width() > viewport()->width())
+            style(frameButtons, Qt::ToolButtonIconOnly);
+        if (layout->sizeHint().width() > viewport()->width())
+            layout->setSpacing(0);
+        if (layout->sizeHint().width() > viewport()->width())
+            onion->setToolButtonStyle(Qt::ToolButtonIconOnly);
+        widget()->setMinimumWidth(layout->sizeHint().width());
+    }
+    void resizeEvent(QResizeEvent *event) override {
+        QScrollArea::resizeEvent(event);
+        if (widget())
+            fit();
+    }
+};
 class FrameDelegate final : public QStyledItemDelegate {
   public:
     using QStyledItemDelegate::QStyledItemDelegate;
@@ -42,7 +79,7 @@ class FrameDelegate final : public QStyledItemDelegate {
         caption.setPointSizeF(ui::TypeCaption);
         p->setFont(caption);
         p->setPen(selected ? t.selectionText : t.muted);
-        p->drawText(metadata, Qt::AlignCenter, lines.value(0));
+        p->drawText(metadata, Qt::AlignCenter, p->fontMetrics().elidedText(lines.value(0), Qt::ElideRight, metadata.width()));
         p->setFont(option.font);
         p->setPen(t.text);
         p->drawText(metadata.translated(0, line + ui::SpaceS), Qt::AlignCenter,
@@ -75,13 +112,19 @@ QVariant TimelineModel::data(const QModelIndex &index, int role) const {
         QElapsedTimer timer;
         timer.start();
         auto image = document->frameComposite(entry.frame);
-        const QString key = QString::number(image.cacheKey()) + ':' + QString::number(thumbnailSize);
+        if (image.isNull()) return {};
+        const auto &theme = ui::current();
+        const QString key = QString::number(image.cacheKey()) + ':' + QString::number(thumbnailSize) +
+                            ':' + QString::number(theme.checkerDark.rgb()) + ':' + QString::number(theme.checkerLight.rgb());
         if (auto cached = thumbnails.object(key)) return *cached;
         QPixmap pixmap(thumbnailSize, thumbnailSize);
-        pixmap.fill(ui::current().checkerDark);
+        pixmap.fill(Qt::transparent);
         QPainter painter(&pixmap);
-        const auto size = image.size().scaled(thumbnailSize, thumbnailSize, Qt::KeepAspectRatio);
+        const auto size = image.size().scaled(thumbnailSize, thumbnailSize, Qt::KeepAspectRatio).expandedTo({1, 1});
         const QRect target((thumbnailSize - size.width()) / 2, (thumbnailSize - size.height()) / 2, size.width(), size.height());
+        // Keep the checker inside the frame so a rectangular texture has a clear edge.
+        painter.setBrushOrigin(target.topLeft());
+        painter.fillRect(target, ui::checkerBrush(6));
         painter.setRenderHint(QPainter::SmoothPixmapTransform, false);
         painter.drawImage(target, image);
         painter.end();
@@ -145,14 +188,14 @@ TimelinePanel::TimelinePanel(DocumentSession *s, QWidget *parent) : QWidget(pare
     setMinimumWidth(240);
     auto layout = new QVBoxLayout(this);
     layout->setContentsMargins(ui::SpaceXL, ui::SpaceS, ui::SpaceXL, ui::SpaceS); layout->setSpacing(ui::SpaceS);
-    auto scrollRow = [this, layout](QHBoxLayout *row) {
+    auto scrollRow = [](QHBoxLayout *row, QScrollArea *scroll) {
         auto content = new QWidget; content->setLayout(row); row->setContentsMargins(0, 0, 0, 0);
-        auto scroll = new QScrollArea; scroll->setFrameShape(QFrame::NoFrame); scroll->setWidget(content);
+        scroll->setFrameShape(QFrame::NoFrame); scroll->setWidget(content);
         scroll->setWidgetResizable(true); scroll->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
         scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded); scroll->setMinimumWidth(0);
-        content->adjustSize(); content->setMinimumWidth(content->sizeHint().width());
+        content->adjustSize();
+        row->setSizeConstraint(QLayout::SetMinimumSize);
         scroll->setFixedHeight(content->sizeHint().height() + ui::ScrollBarWidth);
-        layout->addWidget(scroll);
     };
     auto controls = new QHBoxLayout;
     // Transport controls are icon buttons; frame commands pair an icon with their label.
@@ -181,6 +224,7 @@ TimelinePanel::TimelinePanel(DocumentSession *s, QWidget *parent) : QWidget(pare
     controls->addSpacing(ui::SpaceS);
     auto loop = new QCheckBox("Loop"); loop->setChecked(true); controls->addWidget(loop);
     loop->setObjectName("animationLoop");
+    controls->addSpacing(ui::SpaceS);
     connect(loop, &QCheckBox::toggled, &playback, &PlaybackController::setLoop);
     auto speed = new QComboBox; speed->addItems({"0.25×", "0.5×", "1×", "2×", "4×"}); speed->setCurrentIndex(2);
     speed->setObjectName("animationSpeed");
@@ -189,12 +233,25 @@ TimelinePanel::TimelinePanel(DocumentSession *s, QWidget *parent) : QWidget(pare
     controls->addSpacing(ui::SpaceS); // a hairline separates transport, playback and frame groups
     { auto rule = new QFrame; rule->setProperty("role", "vrule"); rule->setFixedSize(1, ui::IconSize); controls->addWidget(rule); }
     controls->addSpacing(ui::SpaceS);
-    button("Frame", "addFrame", [this] { frameCommand(FrameCommand::Add); }, "add");
-    button("Duplicate", "duplicateFrame", [this] { frameCommand(FrameCommand::Duplicate); }, "duplicate");
-    button("Delete", "deleteFrame", [this] { frameCommand(FrameCommand::Delete); }, "delete");
+    auto transport = new TransportRow;
+    transport->frameButtons = {
+        button("Frame", "addFrame", [this] { frameCommand(FrameCommand::Add); }, "add"),
+        button("Duplicate", "duplicateFrame", [this] { frameCommand(FrameCommand::Duplicate); }, "duplicate"),
+        button("Delete", "deleteFrame", [this] { frameCommand(FrameCommand::Delete); }, "delete")};
+    const QStringList descriptions{"Add blank frame", "Duplicate source frame", "Delete source frame and its entries"};
+    for (int i = 0; i < descriptions.size(); ++i) {
+        transport->frameButtons[i]->setToolTip(descriptions[i]);
+        transport->frameButtons[i]->setAccessibleName(descriptions[i]);
+    }
     controls->addStretch();
-    button("Properties…", "animationProperties", [this] { emit propertiesRequested(); }, "settings");
-    scrollRow(controls);
+    auto properties = button("Properties…", "animationProperties", [this] { emit propertiesRequested(); }, "settings");
+    auto top = new QHBoxLayout;
+    top->addWidget(transport, 1);
+    sequenceTime = ui::hint({});
+    sequenceTime->setObjectName("sequenceDuration");
+    sequenceTime->setWordWrap(false);
+    top->addWidget(sequenceTime);
+    layout->addLayout(top);
     model = new TimelineModel(this);
     view = new QListView; view->setObjectName("frameTimeline"); view->setModel(model);
     view->setItemDelegate(new FrameDelegate(view));
@@ -208,6 +265,9 @@ TimelinePanel::TimelinePanel(DocumentSession *s, QWidget *parent) : QWidget(pare
     view->setHorizontalScrollMode(QAbstractItemView::ScrollPerPixel); view->setContextMenuPolicy(Qt::CustomContextMenu);
     layout->addWidget(view, 1);
     connect(view, &QListView::clicked, this, &TimelinePanel::selected);
+    connect(view->selectionModel(), &QItemSelectionModel::selectionChanged, this, [this] {
+        if (!syncing) updateTiming();
+    });
     connect(view->selectionModel(), &QItemSelectionModel::currentChanged, this, [this](const QModelIndex &index) { if (!syncing) selected(index); });
     connect(view, &QListView::customContextMenuRequested, this, &TimelinePanel::contextMenu);
     connect(model, &TimelineModel::moveRequested, this, &TimelinePanel::moveEntry);
@@ -223,22 +283,33 @@ TimelinePanel::TimelinePanel(DocumentSession *s, QWidget *parent) : QWidget(pare
         row->addSpacing(ui::SpaceL);
     };
     timingRow->setSpacing(ui::SpaceS);
-    timingRow->addWidget(fieldLabel("Source frame")); timingRow->addWidget(sources);
+    sources->setAccessibleName("Source frame");
+    timingRow->addWidget(fieldLabel("Source")); timingRow->addWidget(sources);
     divider(timingRow);
     duration = new QSpinBox; duration->setObjectName("entryDuration"); duration->setRange(0, INT_MAX);
     duration->setSpecialValueText("Default"); duration->setSuffix(" ticks"); duration->setKeyboardTracking(false);
-    timingRow->addWidget(fieldLabel("Entry duration")); timingRow->addWidget(duration);
+    timingRow->addWidget(fieldLabel("Entry")); timingRow->addWidget(duration);
     timingRow->addSpacing(ui::SpaceXL);
     defaultTime = new QSpinBox; defaultTime->setObjectName("defaultDuration"); defaultTime->setRange(1, INT_MAX);
     defaultTime->setSuffix(" ticks"); defaultTime->setKeyboardTracking(false);
     // The unit reads as a word, singular for one tick.
     for (auto spin : {duration, defaultTime}) {
-        const auto unit = [spin](int v) { spin->setSuffix(v == 1 ? " tick" : " ticks"); };
+        const auto unit = [spin](int v) {
+            spin->setSuffix(v == 1 ? " tick" : " ticks");
+            // Leave room for the arrows and suffix without reserving ten digits
+            // in every document. Grow the field for longer frame times.
+            const int digits = std::max(3, int(QString::number(v).size()));
+            const int unused = int(QString::number(spin->maximum()).size()) - digits;
+            spin->setFixedWidth(spin->sizeHint().width() - spin->fontMetrics().horizontalAdvance(QString(unused, '0')));
+        };
         connect(spin, &QSpinBox::valueChanged, spin, unit);
         unit(spin->value());
     }
-    timingRow->addWidget(fieldLabel("Default duration")); timingRow->addWidget(defaultTime);
+    timingRow->addWidget(fieldLabel("Default")); timingRow->addWidget(defaultTime);
     timing = new QLabel("1 tick = 50 ms"); timing->setProperty("role", "hint");
+    timing->setObjectName("selectionDuration");
+    duration->setAccessibleName("Selected entry duration");
+    defaultTime->setAccessibleName("Default entry duration");
     timingRow->insertWidget(timingRow->indexOf(duration) + 1, timing);
     divider(timingRow);
     interpolate = new QCheckBox("Interpolate"); interpolate->setObjectName("animationInterpolate"); timingRow->addWidget(interpolate);
@@ -248,13 +319,22 @@ TimelinePanel::TimelinePanel(DocumentSession *s, QWidget *parent) : QWidget(pare
     zoom->setToolTip("Timeline thumbnail size");
     auto zoomIcon = new QLabel; zoomIcon->setPixmap(ui::lineIcon("zoom-in").pixmap(ui::IconSize, ui::IconSize));
     zoomIcon->setToolTip(zoom->toolTip()); timingRow->addWidget(zoomIcon);
-    timingRow->addWidget(zoom); scrollRow(timingRow);
+    timingRow->addWidget(zoom);
+    auto timingScroll = new QScrollArea;
+    scrollRow(timingRow, timingScroll);
+    layout->addWidget(timingScroll);
     connect(zoom, &QSlider::valueChanged, this, [this](int size) {
         model->setThumbnailSize(size); view->setIconSize({size, size});
         view->setGridSize(FrameDelegate::cardSize(size, view->font()));
         view->setMinimumHeight(view->gridSize().height() + ui::ScrollBarWidth);
     });
     auto onionSettings = new QToolButton;
+    transport->onion = onionSettings;
+    onionSettings->setAccessibleName("Onion skin");
+    onionSettings->setProperty("novaIcon", "layers");
+    onionSettings->setIcon(ui::lineIcon("layers"));
+    onionSettings->setIconSize({ui::IconSize, ui::IconSize});
+    onionSettings->setToolButtonStyle(Qt::ToolButtonTextOnly);
     onionSettings->setText("Onion skin"); onionSettings->setObjectName("onionSettings");
     onionSettings->setToolTip("Onion skin: show adjacent frames while drawing");
     auto onionBody = new QWidget;
@@ -295,14 +375,21 @@ TimelinePanel::TimelinePanel(DocumentSession *s, QWidget *parent) : QWidget(pare
     scope->setProperty("novaIcon", "effects"); scope->setIcon(ui::lineIcon("effects"));
     scope->setIconSize({ui::IconSize, ui::IconSize}); scope->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
     controls->insertWidget(controls->count() - 1, scope);
+    scope->setToolTip(scope->text());
+    scope->setAccessibleName(scope->text());
+    transport->extraButtons = {scope, properties};
+    scrollRow(controls, transport);
     connect(scope, &QToolButton::clicked, this, [this] { emit scopeOperationRequested(); });
-    connect(onion, &QCheckBox::toggled, this, [onionSettings](bool on) {
+    connect(onion, &QCheckBox::toggled, this, [onionSettings, transport](bool on) {
         onionSettings->setText(on ? "Onion skin: on" : "Onion skin");
+        onionSettings->setAccessibleName(onionSettings->text());
+        onionSettings->setToolTip(on ? "Onion skin is on. Configure adjacent frames." : "Onion skin: show adjacent frames while drawing");
+        transport->fit();
     });
     connect(defaultTime, &QSpinBox::valueChanged, this, [this](int ticks) { if (!syncing && document) { auto state = document->animationState(); state.defaultTicks = ticks; apply(state, "Default Frame Timing"); } });
     connect(interpolate, &QCheckBox::toggled, this, [this](bool on) { if (!syncing && document) { auto state = document->animationState(); state.interpolate = on; apply(state, "Animation Interpolation"); } });
     connect(duration, &QSpinBox::valueChanged, this, [this](int ticks) {
-        if (syncing || !document) return;
+        if (syncing || !document || ticks < 0) return;
         auto state = document->animationState();
         for (const auto &index : view->selectionModel()->selectedIndexes()) state.entries[size_t(index.row())].ticks = ticks;
         apply(state, "Playback Entry Timing");
@@ -333,16 +420,50 @@ void TimelinePanel::setDocument(std::shared_ptr<Document> doc) {
         defaultTime->setValue(state.defaultTicks); interpolate->setChecked(state.interpolate);
         int selectedRow = current >= 0 && current < model->rowCount() && model->frameAt(current) == document->activeFrame() ? current : -1;
         if (selectedRow < 0) for (int i = 0; i < model->rowCount(); ++i) if (model->frameAt(i) == document->activeFrame()) { selectedRow = i; break; }
-        if (selectedRow >= 0) {
+        // A Ctrl-click changes the current index before Qt toggles its selection.
+        // Re-selecting that same index during frameSelect would toggle it straight back off.
+        if (selectedRow >= 0 && view->currentIndex().row() != selectedRow) {
             view->setCurrentIndex(model->index(selectedRow));
             if (!structure) for (const auto &index : selectedRows) if (index.row() < model->rowCount()) view->selectionModel()->select(model->index(index.row()), QItemSelectionModel::Select);
-            duration->setValue(state.entries[size_t(selectedRow)].ticks);
-            const int ticks = state.entries[size_t(selectedRow)].ticks ? state.entries[size_t(selectedRow)].ticks : state.defaultTicks;
-            timing->setText(QString("%1 ms · 20 t/s").arg(qint64(ticks) * 50));
         }
+        qint64 total = 0;
+        for (const auto &entry : state.entries)
+            total += entry.ticks ? entry.ticks : state.defaultTicks;
+        sequenceTime->setText("Total " + animationDurationText(total));
+        sequenceTime->setToolTip(QString("%1 playback entries · %2 ticks at 20 ticks per second\n"
+                                         "Preview speed does not change the exported duration.")
+                                     .arg(state.entries.size()).arg(total));
         syncedSerial = document->changeSerial();
-    }
+    } else
+        sequenceTime->clear();
+    updateTiming();
     setEnabled(document && document->animated()); syncing = false;
+}
+void TimelinePanel::updateTiming() {
+    QScopedValueRollback guard(syncing, true);
+    const auto rows = view->selectionModel()->selectedIndexes();
+    duration->setEnabled(!rows.empty());
+    if (rows.empty()) {
+        timing->clear();
+        duration->clear();
+        return;
+    }
+    const int first = model->entryTicks(rows.front().row());
+    bool mixed = false;
+    qint64 total = 0;
+    for (const auto &row : rows) {
+        const int ticks = model->entryTicks(row.row());
+        mixed |= ticks != first;
+        total += ticks ? ticks : defaultTime->value();
+    }
+    // A distinct sentinel lets the user apply the default (zero) to a mixed selection.
+    duration->setMinimum(mixed ? -1 : 0);
+    duration->setSpecialValueText(mixed ? "Mixed" : "Default");
+    duration->setValue(mixed ? -1 : first);
+    duration->setToolTip("Set the duration of every selected playback entry. Enter 0 to use the default.");
+    timing->setText(rows.size() == 1 ? animationDurationText(total)
+                                    : QString("%1 selected · %2").arg(rows.size()).arg(animationDurationText(total)));
+    timing->setToolTip(QString("%1 ticks at 20 ticks per second").arg(total));
 }
 void TimelinePanel::apply(AnimationState state, const QString &label) {
     emit beforeContextChange(); playback.stop(); QString error;
@@ -358,11 +479,7 @@ void TimelinePanel::selected(const QModelIndex &index) {
     const int row = index.row();
     emit beforeContextChange(); playback.stop(); QString error;
     if (!session->frameSelect(document, model->frameAt(row), &error)) emit failure(error);
-    syncing = true;
-    const auto state = document->animationState();
-    duration->setValue(state.entries[size_t(row)].ticks);
-    const int ticks = state.entries[size_t(row)].ticks ? state.entries[size_t(row)].ticks : state.defaultTicks;
-    timing->setText(QString("%1 ms · 20 t/s").arg(qint64(ticks) * 50)); syncing = false;
+    updateTiming();
 }
 void TimelinePanel::navigate(int delta, bool absolute) {
     if (!document || !model->rowCount()) return;

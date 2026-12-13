@@ -5,16 +5,19 @@
 #include "display.h"
 #include "minecraft_animation.h"
 #include "render_layers.h"
+#include "revision.h"
 #include "tints.h"
 #include <QApplication>
 #include <QFile>
 #include <QElapsedTimer>
 #include <QFileInfo>
 #include <QImageReader>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QMetaObject>
 #include <QMutex>
 #include <QMutexLocker>
+#include <QPainter>
 #include <QPointer>
 #include <QRunnable>
 #include <QStyle>
@@ -51,23 +54,64 @@ QCache<QString, CachedPng> &pngCache() {
     static QCache<QString, CachedPng> cache(64 * 1024 * 1024); // bytes of pixel data
     return cache;
 }
-QImage cachedPng(const QString &path, bool decode) {
+QImage previewSheet(const QString &path) {
+    // Keep the same encoded byte budget as static PNG thumbnails.
+    return decodeMinecraftSheet(readFileBytes(path, 96LL * 1024 * 1024));
+}
+enum class PngRequest { CachedOnly, Texture, Sheet };
+QImage cachedPng(const QString &path, PngRequest request) {
     const QFileInfo info(path);
     const qint64 size = info.size(), modified = info.lastModified().toMSecsSinceEpoch();
     {
         QMutexLocker lock(&pngLock());
-        if (const auto *hit = pngCache().object(path); hit && hit->size == size && hit->modified == modified)
+        if (const auto *hit = pngCache().object(path); hit && hit->size == size && hit->modified == modified) {
+            if (request == PngRequest::Texture && qMax(hit->image.width(), hit->image.height()) > Document::MaxDimension)
+                return {};
             return hit->image;
+        }
     }
-    if (!decode)
+    if (request == PngRequest::CachedOnly)
         return {};
-    auto image = loadPng(path);
+    auto image = request == PngRequest::Sheet ? previewSheet(path) : loadPng(path);
     if (!image.isNull()) {
         QMutexLocker lock(&pngLock());
         pngCache().insert(path, new CachedPng{size, modified, image},
                           int(qMin<qsizetype>(image.sizeInBytes(), std::numeric_limits<int>::max())));
     }
     return image;
+}
+// The browser only needs the first playback entry. Avoid materializing every layer
+// and frame of an animation just to draw a small icon.
+QImage textureThumbnail(const QString &file, const QString &metadata) {
+    QJsonValue settings;
+    if (!metadata.isEmpty())
+        settings = QJsonDocument::fromJson(readFileBytes(metadata, 512 * 1024)).object().value("animation");
+    auto image = settings.isObject() ? previewSheet(file) : loadPng(file);
+    if (image.isNull())
+        return {};
+    if (settings.isObject()) {
+        const auto animation = settings.toObject();
+        const auto size = minecraftFrameSize(image.size(), animation);
+        int index = 0;
+        if (animation.contains("frames")) {
+            const auto first = animation.value("frames").toArray().at(0);
+            index = first.isObject() ? first.toObject().value("index").toInt(-1) : first.toInt(-1);
+        }
+        if (!size.isEmpty() && index >= 0) {
+            const int columns = image.width() / size.width();
+            if (index / columns < image.height() / size.height())
+                image = image.copy(index % columns * size.width(), index / columns * size.height(),
+                                   size.width(), size.height());
+        }
+    }
+    const auto size = image.size().scaled(64, 64, Qt::KeepAspectRatio).expandedTo({1, 1});
+    if (size == QSize(64, 64))
+        return image.scaled(size, Qt::IgnoreAspectRatio, Qt::FastTransformation);
+    QImage icon(64, 64, QImage::Format_ARGB32_Premultiplied);
+    icon.fill(Qt::transparent);
+    QPainter painter(&icon);
+    painter.drawImage(QRect(QPoint((64 - size.width()) / 2, (64 - size.height()) / 2), size), image);
+    return icon;
 }
 // The animation of a texture from any source. The baseline cache stores files under their hashes,
 // so the .png.mcmeta is found through the library, never beside the PNG.
@@ -78,9 +122,9 @@ std::shared_ptr<Document> textureAnimation(const mc::Library &library, const QSt
     if (metadata.isEmpty() || !meta.open(QIODevice::ReadOnly) || meta.size() > 512 * 1024)
         return {};
     const auto json = QJsonDocument::fromJson(meta.readAll()).object();
-    if (!json.contains("animation"))
+    if (!json.value("animation").isObject())
         return {};
-    const auto sheet = cachedPng(file, true).convertToFormat(QImage::Format_RGBA8888);
+    const auto sheet = cachedPng(file, PngRequest::Sheet);
     QImage placeholder(1, 1, QImage::Format_RGBA8888);
     placeholder.fill(Qt::transparent);
     auto document = std::make_shared<Document>(file, placeholder);
@@ -110,7 +154,7 @@ IconRecipe buildIcon(const mc::Library &library, const QString &asset, int anima
         if (!path.isEmpty()) {
             // A decoded copy already in the cache answers the size check without reading
             // the header again.
-            const auto known = cachedPng(path, false);
+            const auto known = cachedPng(path, PngRequest::CachedOnly);
             const auto size = known.isNull() ? QImageReader(path, "png").size() : known.size();
             const auto pixels = qint64(size.width()) * size.height();
             if (size.isValid() && pixels <= pixelsLeft) {
@@ -120,7 +164,7 @@ IconRecipe buildIcon(const mc::Library &library, const QString &asset, int anima
                     image = animation->frameComposite(entries[qMax(0, animationEntry) % entries.size()].frame);
                 }
                 if (image.isNull())
-                    image = cachedPng(path, true);
+                    image = cachedPng(path, PngRequest::Texture);
             }
         }
         if (result.fallback.isNull() && !image.isNull())
@@ -153,7 +197,7 @@ IconRecipe buildIcon(const mc::Library &library, const QString &asset, int anima
 struct AssetModel::IconQueue {
     struct Entry {
         QString path;
-        int generation = 0, revision = 0;
+        quint64 request = 0;
         bool fromModel = false;
         IconRecipe recipe;
     };
@@ -288,14 +332,13 @@ void AssetModel::applyIndex(const Index &idx, const QStringList &changed) {
         return;
     }
     ++generation;
-    pool.clear();
-    pending.clear();
     if (!sameStructure) {
         auto keys = nodes.keys();
         std::function<void(Node *)> forget = [&](Node *n) {
             for (auto &child : n->children)
                 forget(child.get());
             cache.remove(n->path);
+            pending.remove(n->path);
             failed.remove(n->path);
             nodes.remove(n->path);
         };
@@ -351,6 +394,9 @@ void AssetModel::applyIndex(const Index &idx, const QStringList &changed) {
         }
     }
     QSet<QString> exact(changed.begin(), changed.end());
+    for (const auto &path : changed)
+        if (path.endsWith(".png.mcmeta", Qt::CaseInsensitive))
+            exact.insert(path.chopped(7));
     const bool everything = exact.contains("");
     QStringList directoryPrefixes;
     for (const auto &path : changed)
@@ -363,6 +409,8 @@ void AssetModel::applyIndex(const Index &idx, const QStringList &changed) {
         return false;
     };
     if (everything) {
+        pool.clear();
+        pending.clear();
         cache.clear();
         failed.clear();
     } else {
@@ -371,6 +419,7 @@ void AssetModel::applyIndex(const Index &idx, const QStringList &changed) {
         for (const auto &path : cache.keys())
             if (invalidated(path)) cache.remove(path);
         failed.removeIf(invalidated);
+        pending.removeIf([&](auto it) { return invalidated(it.key()); });
     }
     // Rows that changed: the changed nodes and, for a changed folder, its whole subtree,
     // found through the tree instead of testing every node's path against every folder.
@@ -381,7 +430,7 @@ void AssetModel::applyIndex(const Index &idx, const QStringList &changed) {
             for (const auto &child : n->children)
                 subtree(child.get());
         };
-        for (const auto &path : changed)
+        for (const auto &path : std::as_const(exact))
             if (const auto *n = nodes.value(path, nullptr)) {
                 if (idx.directories.contains(path))
                     subtree(n);
@@ -407,7 +456,6 @@ void AssetModel::setCategory(const QString &value) {
 }
 void AssetModel::setModelSources(const std::shared_ptr<mc::Library> &library) {
     modelSources = library ? std::make_shared<mc::Library>(*library) : nullptr;
-    ++modelRevision;
     // A whole-library change (project switch, version change, resource-stack reload)
     // flushes every model icon. A scoped update drops only icons whose recipe reads a
     // changed asset: the asset itself plus everything reaching it over reverse
@@ -429,10 +477,10 @@ void AssetModel::setModelSources(const std::shared_ptr<mc::Library> &library) {
                 cache.remove(path);
                 ++iconCounters.invalidated;
             }
-        pending.removeIf(isModelIcon);
+        pending.removeIf([](auto it) { return isModelIcon(it.key()); });
         failed.removeIf(isModelIcon);
         if (iconQueue)
-            iconQueue->ready.clear();
+            std::erase_if(iconQueue->ready, [](const auto &entry) { return entry.fromModel; });
     } else
         for (const auto &path : stale)
             if (isModelIcon(path)) {
@@ -472,7 +520,7 @@ void AssetModel::drainIconQueue() const {
         auto entry = std::move(iconQueue->ready.front());
         iconQueue->ready.pop_front();
         ++finished;
-        if (entry.generation != generation || (entry.fromModel && entry.revision != modelRevision))
+        if (pending.value(entry.path) != entry.request)
             continue; // superseded by a flush; a newer request may already be running
         pending.remove(entry.path);
         auto im = entry.recipe.fallback;
@@ -506,7 +554,9 @@ void AssetModel::drainIconQueue() const {
         }
         cache.insert(entry.path, new QIcon(QPixmap::fromImage(im)), 64 * 64 * 4);
         const auto index = indexFor(entry.path);
-        emit const_cast<AssetModel *>(this)->dataChanged(index, index, {Qt::DecorationRole});
+        if (index.isValid())
+            emit const_cast<AssetModel *>(this)->dataChanged(index, index, {Qt::DecorationRole});
+        emit const_cast<AssetModel *>(this)->assetIconReady(entry.path);
     }
     iconCounters.longestStallNs = qMax(iconCounters.longestStallNs, turn.nsecsElapsed());
     if (!iconQueue->ready.empty())
@@ -577,39 +627,49 @@ QVariant AssetModel::data(const QModelIndex &i, int role) const {
         return {};
     if (n->directory)
         return standardIcon(true);
+    return requestIcon(n->path, n->modelIcon);
+}
+QIcon AssetModel::assetIcon(const QString &path) const {
+    if (!hasFile(path))
+        return {};
+    return requestIcon(path, isModelIcon(path));
+}
+QIcon AssetModel::requestIcon(const QString &path, bool modelIcon) const {
     static const bool noThumbnails = QApplication::arguments().contains("--no-thumbnails");
     if (noThumbnails)
         return standardIcon(false);
-    if (auto icon = cache.object(n->path))
+    if (auto icon = cache.object(path))
         return *icon;
     // The row is being painted; its finished recipe should be captured before the rest.
-    if (iconQueue && pending.contains(n->path))
-        iconQueue->promote(n->path);
-    const auto sources = n->modelIcon ? modelSources : nullptr;
-    if ((sources || n->path.endsWith(".png", Qt::CaseInsensitive)) && !pending.contains(n->path) &&
-        !failed.contains(n->path) && pending.size() < 128) {
+    if (iconQueue && pending.contains(path))
+        iconQueue->promote(path);
+    const auto sources = modelIcon ? modelSources : nullptr;
+    if ((sources || path.endsWith(".png", Qt::CaseInsensitive)) && !pending.contains(path) &&
+        !failed.contains(path) && pending.size() < 128) {
         // Baseline rows come from the shared read-only cache; project rows from the project.
-        const auto record = sourceIndex.records.constFind(n->path);
+        const auto record = sourceIndex.records.constFind(path);
         const bool cached = record != sourceIndex.records.cend() &&
                             record->origin == AssetIdentity::Origin::Baseline && !record->filesystemPath.isEmpty();
-        QString path = n->path, full = cached ? record->filesystemPath : project + '/' + path;
-        int gen = generation;
-        int revision = modelRevision;
-        pending.insert(path);
-        pool.start(QRunnable::create([this, path, full, gen, revision, sources] {
+        const auto full = cached ? record->filesystemPath : project + '/' + path;
+        QString metadata;
+        if (!sources && record != sourceIndex.records.cend() && !record->metadataReference.isEmpty())
+            metadata = sourceIndex.records.value(record->metadataReference).filesystemPath;
+        const auto request = ++nextIconRequest;
+        pending.insert(path, request);
+        pool.start(QRunnable::create([this, path, full, metadata, request, sources] {
             auto recipe = sources ? buildIcon(*sources, path) : IconRecipe{};
             if (!sources)
-                recipe.fallback = loadPng(full);
-            if (!recipe.fallback.isNull())
+                recipe.fallback = textureThumbnail(full, metadata);
+            else if (!recipe.fallback.isNull())
                 recipe.fallback = recipe.fallback.scaled(64, 64, Qt::IgnoreAspectRatio, Qt::FastTransformation);
             QMetaObject::invokeMethod(
                 const_cast<AssetModel *>(this),
-                [this, path, gen, revision, fromModel = bool(sources), recipe = std::move(recipe)] {
-                    if (gen != generation || (fromModel && revision != modelRevision))
+                [this, path, request, fromModel = bool(sources), recipe = std::move(recipe)] {
+                    if (pending.value(path) != request)
                         return;
                     if (!iconQueue)
                         iconQueue = std::make_unique<IconQueue>();
-                    iconQueue->push(IconQueue::Entry{path, gen, revision, fromModel, std::move(recipe)});
+                    iconQueue->push(IconQueue::Entry{path, request, fromModel, std::move(recipe)});
                     scheduleIconDrain();
                 },
                 Qt::QueuedConnection);

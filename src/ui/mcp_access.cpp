@@ -5,13 +5,17 @@
 #include <QListWidget>
 #include <QPlainTextEdit>
 #include "service.h"
+#include "changeset.h"
 #include "mcp_setup.h"
+#include <QGridLayout>
+#include <QScrollArea>
 #include <QTabWidget>
 #include <QGroupBox>
 #include "theme.h"
 #include <QScreen>
 #include "scope.h"
 #include "texture_edit.h"
+#include "pixel_art.h"
 #include "minecraft_animation.h"
 #include "project.h"
 #include "vanilla_access.h"
@@ -43,7 +47,6 @@ namespace {
 constexpr int MaxEditDimension = 256;
 constexpr int MaxEditPixelBytes = 4 * 1024 * 1024;
 constexpr int MaxReportedFrames = 128;
-constexpr int MaxOpenDocuments = 32; // texture documents nova.asset.open may keep open
 
 bool rasterDestination(mcp::Scope &scope, const QString &path) {
     return scope.vacant(path) && scope.vacant(path + ".mcmeta");
@@ -71,24 +74,6 @@ QJsonObject destinationError(mcp::Scope &scope, const QStringList &paths) {
         }
     }
     return {};
-}
-
-QString creationAssetPath(const QJsonObject &args, bool model) {
-    const auto nameSpace = args["namespace"].toString();
-    const auto logical = args["path"].toString();
-    const auto parts = QStringList{nameSpace} + logical.split('/');
-    static const QRegularExpression device("^(con|prn|aux|nul|com[0-9]|lpt[0-9])($|\\.)");
-    for (const auto &part : parts)
-        if (part.isEmpty() || part.endsWith('.') || device.match(part).hasMatch() ||
-            part == ".nova")
-            return {};
-    if (logical.endsWith(".png") || logical.endsWith(".mcmeta"))
-        return {};
-    if (model && logical.endsWith(".json"))
-        return {};
-    const auto path = "assets/" + nameSpace + (model ? "/models/" : "/textures/") +
-                      logical + (model ? ".json" : ".png");
-    return mcp::logicalAsset(path) ? path : QString{};
 }
 
 template <typename DocumentType>
@@ -119,25 +104,15 @@ QJsonObject documentState(const mcp::Snapshot &scope, const Document &doc, bool 
             break;
         frames.append(QJsonObject{{"id", frame.id.toString(QUuid::WithoutBraces)}, {"name", frame.name}});
     }
-    state["width"] = doc.image.width();
-    state["height"] = doc.image.height();
-    state["animated"] = doc.animated();
+    const auto target = mcp::textureEditContext(doc);
+    for (auto it = target.begin(); it != target.end(); ++it)
+        state[it.key()] = it.value();
     state["layers"] = layers;
     state["frames"] = frames;
     state["frameCount"] = qint64(animation.frames.size());
     state["playbackCount"] = qint64(animation.entries.size());
     state["defaultTicks"] = animation.defaultTicks;
     state["interpolate"] = animation.interpolate;
-    state["activeFrame"] = doc.activeFrame().toString(QUuid::WithoutBraces);
-    state["activeLayer"] = doc.activeLayer().toString(QUuid::WithoutBraces);
-    // Pixel commands only change selected pixels, so agents need to see the selection.
-    QJsonValue bounds;
-    if (doc.hasSelection()) {
-        const auto area = ops::maskBounds(doc.selection());
-        bounds = area.isEmpty() ? QJsonValue(QJsonValue::Null) : QJsonObject{{"x", area.x()}, {"y", area.y()},
-                                                                            {"width", area.width()}, {"height", area.height()}};
-    }
-    state["selection"] = QJsonObject{{"present", doc.hasSelection()}, {"bounds", bounds}};
     return state;
 }
 QJsonObject documentState(const mcp::Snapshot &scope, const mc::ModelEdit &doc, bool details = true) {
@@ -254,14 +229,21 @@ QJsonObject contactSheet(const mcp::Snapshot &snapshot, mcp::Scope &scope, const
         if (!id.toString().startsWith("vanilla:"))
             wanted.insert(id.toString());
     QHash<QString, QString> paths;
+    // Bulk edits already resolved these handles while preparing their targets.
+    for (const auto &id : ids) {
+        const auto key = id.toString();
+        const auto known = snapshot.resolvedTargets.value(key, snapshot.openAssetPaths.value(key));
+        if (known.endsWith(".png") && mcp::logicalAsset(known) && wanted.remove(key))
+            paths.insert(key, known);
+    }
     for (const auto &path : snapshot.index.files) {
+        if (wanted.isEmpty())
+            break;
         if (!path.endsWith(".png") || !mcp::logicalAsset(path))
             continue;
         const auto id = mcp::assetIdentifier(snapshot, path);
         if (wanted.remove(id))
             paths.insert(id, path);
-        if (wanted.isEmpty())
-            break;
     }
     if (!wanted.isEmpty())
         return mcp::toolError("asset_not_found", "Each contact-sheet ID must refer to an indexed pack texture.");
@@ -764,7 +746,8 @@ void Window::ensureMcpService() {
             };
             if (tool == "nova.workflow.execute" || tool == "nova.workflow.plan" || tool == "nova.texture.adjust_bulk" ||
                 tool.startsWith("nova.drafts.") ||
-                tool == "nova.asset.create" || tool.endsWith(".edit") || tool.startsWith("nova.edit.") ||
+                tool == "nova.asset.create" || tool == "nova.texture.create_png" ||
+                tool.endsWith(".edit") || tool.startsWith("nova.edit.") ||
                 !mcp::compactTextureCommand(tool).isEmpty()) {
                 auto addOpen = [&](const QString &path) {
                     if (snapshot.index.records.contains(path))
@@ -775,7 +758,7 @@ void Window::ensureMcpService() {
                 for (const auto &doc : session.all())
                     addOpen(QDir(project).relativeFilePath(doc->path));
                 if (tool == "nova.texture.adjust_bulk")
-                    snapshot.freeDocumentSlots = std::max(0, MaxOpenDocuments - int(session.all().size()));
+                    snapshot.freeDocumentSlots = std::max(0, mcp::MaxOpenTextureDocuments - int(session.all().size()));
             }
             const bool batch = tool == "nova.assets.inspect_batch";
             const bool context = tool == "nova.assets.context";
@@ -803,6 +786,9 @@ void Window::ensureMcpService() {
                         continue;
                     if (doc->strokeOpen()) {
                         snapshot.busyTextures.insert(relative);
+                    } else if (tool == "nova.project.info") {
+                        snapshot.textures.insert(relative, mcp::textureEditContext(*doc));
+                        snapshot.revisions.insert(relative, revisionToken(snapshot, *doc));
                     } else {
                         snapshot.textureDocuments.insert(relative, doc->recoverySnapshot());
                         snapshot.revisions.insert(relative, revisionToken(snapshot, *doc));
@@ -1033,7 +1019,7 @@ void Window::ensureMcpService() {
                         return toolError("document_busy", "Close the vanilla baseline tab before opening this pack texture.");
                     QString error;
                     if (added) {
-                        if (session.all().size() >= MaxOpenDocuments)
+                        if (session.all().size() >= mcp::MaxOpenTextureDocuments)
                             return toolError("open_limit", "Close a texture before opening more documents "
                                              "(nova.asset.close closes one without unsaved changes).");
                         const auto metadataPath = relative + ".mcmeta";
@@ -1116,17 +1102,18 @@ void Window::ensureMcpService() {
                 };
                 return {};
             }
-            const bool create = request.tool == "nova.asset.create";
+            const bool completePng = request.tool == "nova.texture.create_png";
+            const bool create = request.tool == "nova.asset.create" || completePng;
             if (create || request.tool == "nova.asset.create_preview") {
                 const auto args = request.arguments;
-                if (args["indexRevision"] != snapshot.indexRevision)
+                if ((!completePng || args.contains("indexRevision")) && args["indexRevision"] != snapshot.indexRevision)
                     return toolError("stale_index", "Inspect the current project index before creating an asset.");
                 const auto source = args["source"].toString();
-                if (args.contains("source") == args.contains("parameters"))
+                if (!completePng && args.contains("source") == args.contains("parameters"))
                     return toolError("invalid_arguments", "Supply exactly one of parameters or source.");
                 const auto parameters = args["parameters"].toObject();
                 const bool modelCreation = parameters["command"] == "model";
-                const auto relative = creationAssetPath(args, modelCreation);
+                const auto relative = mcp::creationAssetPath(args["namespace"].toString(), args["path"].toString(), modelCreation);
                 if (relative.isEmpty())
                     return toolError("invalid_asset_path", "Use a relative Minecraft resource path without a file extension.");
                 const auto absolute = snapshot.root + '/' + relative;
@@ -1240,7 +1227,14 @@ void Window::ensureMcpService() {
                     return {};
                 }
                 std::shared_ptr<Document> draft;
-                if (!source.isEmpty()) {
+                if (completePng) {
+                    QImage pixels;
+                    if (const auto error = mcp::pixelArtImage(args, pixels); !error.isEmpty())
+                        return error;
+                    draft = DocumentSession::newRaster(absolute, pixels, "Pixel art", 0, 1, false, nullptr);
+                    if (!draft)
+                        return toolError("creation_failed", "Could not create this texture. Check the destination.");
+                } else if (!source.isEmpty()) {
                     const auto from = source.startsWith("vanilla:") ? QString{} : mcp::resolveAssetPath(snapshot, source);
                     auto doc = reviewRaster(from);
                     if (doc && baselineDocs.contains(doc->id()))
@@ -1251,13 +1245,16 @@ void Window::ensureMcpService() {
                 const auto width = draft ? draft->image.width() : parameters["width"].toInt();
                 const auto height = draft ? draft->image.height() : parameters["height"].toInt();
                 const auto frames = draft ? int(draft->animationState().frames.size()) : parameters["frames"].toInt();
+                // Keep the tool's creation limit independent of the desktop timeline's frame budget.
+                if (!draft && (frames < 0 || frames > 15))
+                    return toolError("invalid_arguments", "New animations support up to 15 starting frames.");
                 QJsonObject response{{"assetId", mcp::assetIdentifier(snapshot, relative)}, {"path", relative},
                     {"type", draft ? QJsonValue(draft->animated() ? "animation" : "texture") : parameters["command"]},
                     {"width", width}, {"height", height}, {"frameCount", qMax(frames, 1)},
                     {"estimatedPixelBytes", draft ? draft->pixelBytes() : 4 * width * height * (qMax(frames, 1) + 1)},
                     {"supported", true}, {"warnings", QJsonArray{}},
                     {"references", QJsonArray{}}, {"conflictPolicy", "reject"}};
-                if (draft)
+                if (!source.isEmpty())
                     response["source"] = source;
                 if (!create)
                     return response;
@@ -1269,7 +1266,8 @@ void Window::ensureMcpService() {
                     indexDebounce->start();
                     return toolError("stale_index", "Wait for the resource directory to be indexed.");
                 }
-                commit = [this, snapshot, check, relative, absolute, expectedIndex, parameters, draft,
+                commit = [this, snapshot, check, relative, absolute, expectedIndex, parameters, draft, completePng,
+                          save = args["save"].toBool(), preview = args["returnPreview"].toBool(),
                           width, height, frames, response]() mutable -> QJsonObject {
                     if (indexBusy || indexGeneration != expectedIndex)
                         return toolError("stale_index", "The project index changed before publication.");
@@ -1302,9 +1300,33 @@ void Window::ensureMcpService() {
                     recoveredKeys[doc->id()] = qint64(doc->changeSerial());
                     model->applyIndex(browserIndex(), {relative});
                     showTextureDocument(doc);
+                    if (completePng) {
+                        const auto id = documentIdentifier(doc->instanceId());
+                        auto preserved = [&](const QString &code, const QString &message, const QStringList &written = {}) {
+                            return toolError(code, message, {{"draftPreserved", true}, {"path", relative},
+                                {"assetId", response["assetId"]}, {"documentId", id},
+                                {"revision", revisionToken(snapshot, *doc)}, {"written", QJsonArray::fromStringList(written)}});
+                        };
+                        if (save) {
+                            mcp::Scope fresh(snapshot.root, snapshot.rootIdentity);
+                            if (project != snapshot.root || !rasterDestination(fresh, relative) ||
+                                QFileInfo::exists(nativeDocumentPath(snapshot.root, absolute)))
+                                return preserved("asset_conflict", "The destination changed. The draft is still open.");
+                            const auto outcome = saveDocumentToPack(doc, false);
+                            if (!outcome.ok())
+                                return preserved(outcome.code, outcome.message, outcome.written);
+                            response["written"] = QJsonArray::fromStringList(outcome.written);
+                        }
+                        response["documentId"] = id;
+                        response["revision"] = revisionToken(snapshot, *doc);
+                        response["dirty"] = documentDirty(*doc);
+                        response["status"] = save ? "saved" : "draft";
+                        if (preview)
+                            appendPreview(response, rasterPreview(doc->image));
+                    }
                     metrics.record("mcp_raster_create_publication", publication);
                     response["document"] = documentState(snapshot, *doc);
-                    response["provisional"] = true;
+                    response["provisional"] = !doc->revision().exists;
                     response["changed"] = true;
                     response["changeSummary"] = QJsonObject{{"assetPath", relative}};
                     return response;
@@ -1325,7 +1347,7 @@ void Window::ensureMcpService() {
                 {"maxDimension", MaxEditDimension}, {"maxPixelBytes", MaxEditPixelBytes},
                 {"tools", QJsonArray{"nova.texture.edit", "nova.layer.edit", "nova.animation.edit",
                                      "nova.model.edit", "nova.uv.edit", "nova.edit.batch", "nova.edit.undo", "nova.edit.redo",
-                                     "nova.texture.put_pixels", "nova.texture.palette_remap", "nova.texture.gradient_map",
+                                     "nova.texture.create_png", "nova.texture.put_pixels", "nova.texture.palette_remap", "nova.texture.gradient_map",
                                      "nova.texture.harmonize_palette", "nova.texture.erase", "nova.texture.adjust_bulk", "nova.asset.open",
                                      "nova.asset.close"}}};
             if (capabilities && asset.isEmpty())
@@ -1888,7 +1910,6 @@ void Window::createMcpAccessDialog(int page) {
     overview->setTextFormat(Qt::PlainText);
     overview->setWordWrap(true);
     overview->setTextInteractionFlags(Qt::TextSelectableByMouse);
-    overview->setProperty("role", "value");
     overview->setProperty("role", "strong");
     auto overviewRow = new QHBoxLayout;
     overviewRow->setSpacing(ui::SpaceL);
@@ -1902,11 +1923,15 @@ void Window::createMcpAccessDialog(int page) {
     auto mcpTabs = new QTabWidget(dialog);
     mcpTabs->setObjectName("mcpTabs");
     outer->addWidget(mcpTabs);
-    auto accessPage = new QWidget(mcpTabs);
+    auto accessScroll = new QScrollArea(mcpTabs);
+    accessScroll->setObjectName("mcpAccessScroll");
+    accessScroll->setFrameShape(QFrame::NoFrame);
+    accessScroll->setWidgetResizable(true);
+    accessScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    auto accessPage = new QWidget;
     accessPage->setObjectName("mcpAccessPage");
-    // Sections: what is connected now, then what you allow. Widgets, texts and actions are
-    // unchanged; the boxes only group them.
     auto pageLayout = new QVBoxLayout(accessPage);
+    accessScroll->setWidget(accessPage);
     pageLayout->setContentsMargins(0, ui::PanelPadding, 0, 0);
     pageLayout->setSpacing(ui::PanelPadding);
     auto section = [accessPage, pageLayout](const QString &title, const char *name) {
@@ -1920,7 +1945,7 @@ void Window::createMcpAccessDialog(int page) {
     };
     auto statusLayout = section("Connection status", "mcpStatusSection");
     auto layout = section("Authorization", "mcpAuthorizationSection");
-    mcpTabs->addTab(accessPage, "Access");
+    mcpTabs->addTab(accessScroll, "Access");
     mcpTabs->addTab(createMcpSetupPage(mcpTabs, [this] {
         return mcpService && mcpService->status() == "Connected"
             ? mcpService->clientName() + " · " + mcpService->permission() : QString{};
@@ -1940,6 +1965,7 @@ void Window::createMcpAccessDialog(int page) {
     projectLabel->setWordWrap(true);
     projectLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
     statusLayout->addWidget(projectLabel);
+    statusLayout->addWidget(agentPackActions(accessPage));
     auto status = new QLabel(dialog);
     status->setObjectName("mcpAccessStatus");
     status->setTextFormat(Qt::PlainText);
@@ -1954,28 +1980,54 @@ void Window::createMcpAccessDialog(int page) {
     workflowActivity->setTextFormat(Qt::PlainText);
     workflowActivity->setWordWrap(true);
     statusLayout->addWidget(workflowActivity);
-    auto row = new QHBoxLayout;
+    auto row = new QGridLayout;
     row->setSpacing(ui::SpaceM);
     layout->addLayout(row);
     auto authorize = new QPushButton("Allow read-only", dialog);
     authorize->setObjectName("mcpAuthorize");
-    row->addWidget(authorize);
+    row->addWidget(authorize, 0, 0);
     auto write = new QPushButton("Allow editing…", dialog);
     write->setObjectName("mcpAuthorizeEditing");
-    row->addWidget(write);
+    row->addWidget(write, 0, 1);
     auto copy = new QPushButton("Copy connection code", dialog);
     copy->setObjectName("mcpCopyCode");
-    row->addWidget(copy);
+    row->addWidget(copy, 1, 0);
     auto revoke = new QPushButton("Revoke access", dialog);
     revoke->setObjectName("mcpRevoke");
-    row->addWidget(revoke);
-    row->addStretch();
+    row->addWidget(revoke, 1, 1);
+    row->setColumnStretch(0, 1);
+    row->setColumnStretch(1, 1);
     layout = pageLayout; // the review pane follows the two sections
+    auto reviewRow = new QHBoxLayout;
+    layout->addLayout(reviewRow);
     auto reviewToggle = new QToolButton(dialog);
-    reviewToggle->setText("Review changes");
+    reviewToggle->setText("Latest operation");
+    reviewToggle->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    reviewToggle->setArrowType(Qt::RightArrow);
     reviewToggle->setCheckable(true);
     reviewToggle->setObjectName("mcpReviewToggle");
-    layout->addWidget(reviewToggle, 0, Qt::AlignLeft);
+    reviewRow->addWidget(reviewToggle);
+    reviewRow->addStretch();
+    if (changesets) {
+        auto group = new QPushButton("Agent Changes…");
+        group->setObjectName("mcpReviewGroup");
+        group->setToolTip("Compare all edits and decide what to keep or undo together.");
+        reviewRow->addWidget(group);
+        auto updateGroup = [this, group] {
+            const auto &set = changesets->current();
+            const auto count = set.count(mcp::ChangeEntry::Status::Pending);
+            group->setText(count ? QString("Agent Changes (%1)…").arg(count) : QString("Agent Changes…"));
+            group->setVisible(!set.entries.isEmpty() || changesets->canUndo() || changesets->canRedo());
+        };
+        connect(changesets, &mcp::ChangesetQueue::changed, group, updateGroup);
+        updateGroup();
+        connect(group, &QPushButton::clicked, dialog, [this, dialog] {
+            showAgentChanges(dialog, "mcpChangesDialog", [this, dialog] {
+                dialog->close();
+                activateWindow();
+            });
+        });
+    }
     auto reviewPane = new QWidget(dialog);
     auto reviewLayout = new QVBoxLayout(reviewPane);
     reviewLayout->setContentsMargins(0, 0, 0, 0);
@@ -1984,7 +2036,13 @@ void Window::createMcpAccessDialog(int page) {
     reviewTitle->setTextFormat(Qt::PlainText);
     reviewTitle->setWordWrap(true);
     reviewTitle->setTextInteractionFlags(Qt::TextSelectableByMouse);
-    reviewLayout->addWidget(reviewTitle);
+    auto reviewHeading = new QHBoxLayout;
+    reviewLayout->addLayout(reviewHeading);
+    reviewHeading->addWidget(reviewTitle, 1);
+    auto nextIssue = new QPushButton("Show issue", reviewPane);
+    nextIssue->setObjectName("mcpReviewNextIssue");
+    nextIssue->setToolTip("Go to a rejected edit, unavailable asset or unsaved draft.");
+    reviewHeading->addWidget(nextIssue);
     auto stages = new QListWidget(reviewPane);
     stages->setObjectName("mcpReviewStages");
     stages->setAccessibleName("Workflow stages");
@@ -1992,6 +2050,17 @@ void Window::createMcpAccessDialog(int page) {
     stages->setMaximumHeight(128);
     stages->setHorizontalScrollMode(QAbstractItemView::ScrollPerPixel);
     reviewLayout->addWidget(stages);
+    connect(nextIssue, &QPushButton::clicked, stages, [stages] {
+        for (int step = 1; step <= stages->count(); ++step) {
+            const auto row = (stages->currentRow() + step) % stages->count();
+            if (stages->item(row)->data(Qt::UserRole).toBool()) {
+                stages->setCurrentRow(row);
+                stages->scrollToItem(stages->item(row));
+                stages->setFocus();
+                return;
+            }
+        }
+    });
     auto stageDetail = new QLabel(reviewPane);
     stageDetail->setTextFormat(Qt::PlainText);
     stageDetail->setWordWrap(true);
@@ -2021,6 +2090,14 @@ void Window::createMcpAccessDialog(int page) {
     layout->addStretch(); // sections keep their natural height
     reviewPane->hide();
     connect(reviewToggle, &QToolButton::toggled, reviewPane, &QWidget::setVisible);
+    connect(reviewToggle, &QToolButton::toggled, accessScroll, [=](bool expanded) {
+        reviewToggle->setArrowType(expanded ? Qt::DownArrow : Qt::RightArrow);
+        if (expanded)
+            QTimer::singleShot(0, accessScroll, [=] {
+                if (reviewToggle->isChecked())
+                    accessScroll->ensureWidgetVisible(more, 0, ui::PanelPadding);
+            });
+    });
     const auto selectedStage = [this, stages]() -> mcp::ReviewStage {
         return mcpService->workflowReview().stages.value(stages->currentRow());
     };
@@ -2044,17 +2121,23 @@ void Window::createMcpAccessDialog(int page) {
         const bool available = model || raster || collection.records.contains(stage.path);
         const bool undoable = canUndo(stage) && mcpService->workflowReview().tool != "nova.edit.undo";
         open->setEnabled(available);
-        inspect->setEnabled(stage.state == "Committed" && !stage.path.isEmpty());
+        inspect->setEnabled(stage.state == "Committed" && !stage.path.isEmpty() &&
+            std::any_of(comparisons.cbegin(), comparisons.cend(), [&](const auto &capture) {
+                return capture.path == stage.path && capture.afterRevision == stage.revision;
+            }));
         historyAction->setEnabled(bool(raster));
         undo->setEnabled(undoable);
         QStringList details;
         if (!stage.operations.isEmpty())
             details << stage.operations.join(", ");
-        if (stage.state == "Committed" && !stage.changed)
+        if (stage.state == "Committed" && !stage.changed && stage.outcome.isEmpty())
             details << "No document change";
         if (model || raster)
-            details << ((model ? model->modified() : raster->modified()) ? "Unsaved changes" : "Clean")
-                    << (undoable ? "Undo available" : "Undo unavailable");
+            details << ((model ? model->modified() : documentDirty(*raster)) ? "Unsaved changes" : "Up to date");
+        if (undoable)
+            details << "Undo available";
+        if (!stage.message.isEmpty())
+            details << stage.message;
         stageDetail->setText(details.join(" · "));
     };
     connect(stages, &QListWidget::currentRowChanged, dialog, refreshStage);
@@ -2109,34 +2192,55 @@ void Window::createMcpAccessDialog(int page) {
     auto reviewTimer = new QTimer(reviewPane);
     reviewTimer->setInterval(250);
     connect(reviewTimer, &QTimer::timeout, reviewPane, refreshStage);
-    connect(reviewToggle, &QToolButton::toggled, dialog, [reviewTimer, refreshStage](bool expanded) {
-        if (expanded) {
-            refreshStage();
-            reviewTimer->start();
-        } else
+    const auto refreshReview = [=, this] {
+        if (!reviewToggle->isChecked()) {
             reviewTimer->stop();
-    });
-    const auto refreshReview = [this, reviewTitle, stages, refreshStage, reviewToggle] {
-        if (!reviewToggle->isChecked())
             return;
+        }
         const auto &review = mcpService->workflowReview();
-        reviewTitle->setText(review.id.isEmpty() ? "No workflow activity yet" :
-            QString("%1 · %2\n%3 · %4").arg(review.state, review.id.left(12), review.client,
+        const bool hasStages = !review.stages.isEmpty();
+        for (QWidget *widget : QList<QWidget *>{stages, stageDetail, open, inspect})
+            widget->setVisible(hasStages);
+        undo->setVisible(hasStages);
+        historyAction->setVisible(hasStages);
+        problems->setEnabled(!project.isEmpty());
+        more->setText(hasStages ? "Actions" : "Validation");
+        reviewTitle->setToolTip(review.id);
+        reviewTitle->setText(review.id.isEmpty() ? "After an agent edits or saves a file, you can review the result here." :
+            QString("%1 · %2\n%3 · %4").arg(mcp::toolDisplayName(review.tool), review.state, review.client,
                                             QFileInfo(review.project).fileName()) +
-            (review.stages.size() > 1 ? QString("\nEach stage commits on its own. There is no workflow rollback.")
+            (review.stages.size() > 1 && !review.tool.startsWith("nova.drafts.") ? QString("\nEach edit has its own undo step.")
                                       : QString{}) +
             (review.error.isEmpty() ? QString{} : "\n" + review.error));
-        const auto selected = stages->currentRow();
         const QSignalBlocker block(stages);
-        stages->clear();
+        if (stages->property("reviewId").toString() != review.id) {
+            stages->clear();
+            stages->setProperty("reviewId", review.id);
+        }
+        int row = 0, issues = 0;
         for (const auto &stage : review.stages) {
             const auto asset = stage.path.isEmpty() ? stage.assetId.left(12) : stage.path;
-            auto item = new QListWidgetItem(stage.state + " · " +
-                (asset.isEmpty() ? QString("New asset") : asset), stages);
-            item->setToolTip(item->text());
+            const auto outcome = stage.outcome.isEmpty() ? stage.state : stage.outcome;
+            const bool issue = stage.state == "Rejected" || stage.state == "Unavailable" || stage.outcome == "Draft kept";
+            issues += issue;
+            auto item = row < stages->count() ? stages->item(row) : new QListWidgetItem(stages);
+            item->setText(outcome + " · " + (asset.isEmpty() ? stage.operations.join(", ") : asset));
+            item->setData(Qt::UserRole, issue);
+            item->setToolTip(stage.message.isEmpty() ? item->text() : item->text() + '\n' + stage.message);
+            ++row;
         }
-        if (stages->count())
-            stages->setCurrentRow(std::clamp(selected, 0, stages->count() - 1));
+        while (stages->count() > row)
+            delete stages->takeItem(row);
+        nextIssue->setVisible(issues > 0 && row > 1);
+        nextIssue->setText(issues <= 1 ? "Show issue" : QString("Next issue (%1)").arg(issues));
+        if (!hasStages) {
+            reviewTimer->stop();
+            return;
+        }
+        if (!reviewTimer->isActive())
+            reviewTimer->start();
+        if (stages->currentRow() < 0)
+            stages->setCurrentRow(0);
         refreshStage();
     };
     connect(mcpService, &mcp::Service::changed, dialog, refreshReview);
@@ -2146,7 +2250,9 @@ void Window::createMcpAccessDialog(int page) {
         const auto permission = mcpService->permission();
         const auto error = mcpService->error();
         QStringList summary{mcpBridgeSummary()};
-        if (state == "Connected")
+        if (project.isEmpty())
+            summary << "Open a resource pack to allow access.";
+        else if (state == "Connected")
             summary << "Client connected · " + mcpService->clientName() + " · " + permission;
         else if (state == "Waiting for client")
             summary << (mcpService->offeredToAgents()
@@ -2180,6 +2286,7 @@ void Window::createMcpAccessDialog(int page) {
         revoke->setEnabled(state != "Disabled");
     };
     connect(mcpService, &mcp::Service::changed, dialog, refresh);
+    connect(this, &QWidget::windowTitleChanged, dialog, refresh);
     connect(authorize, &QPushButton::clicked, dialog, [this] { mcpService->authorize(project); });
     connect(write, &QPushButton::clicked, dialog, [this, dialog] {
         const auto selected = project;

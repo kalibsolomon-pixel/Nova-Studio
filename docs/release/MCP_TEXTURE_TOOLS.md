@@ -1,10 +1,63 @@
 # Texture authoring tools (MCP)
 
+## Create pixel art in one call
+
+With editing access, `nova.texture.create_png` creates a new, static texture in an existing
+texture folder. Use the current `projectId` and `generation` from the ACP task context or
+`nova.project.info`. For example, these arguments draw a small gem in
+`assets/nova/textures/item/gem.png` once you substitute the two connection values.
+
+```json
+{
+  "projectId": "<projectId>",
+  "generation": "<generation>",
+  "namespace": "nova",
+  "path": "item/gem",
+  "palette": ["#163357", "#35BCEA", "#E4FAFF"],
+  "rows": ["..000..", ".02110.", "0211110", "0111110", ".01110.", "..010..", "...0..."],
+  "returnPreview": true,
+  "save": false
+}
+```
+
+Use equal-width rows with `.` for transparent pixels and `0-9a-zA-Z` as palette indices.
+The palette accepts up to 62 colours in `#RRGGBB` or `#RRGGBBAA`. If the agent already generated
+a static PNG, supply `pngBase64` alone in place of `palette` and `rows`. Send raw base64 without
+a data URL prefix, up to 61,440 characters. Both formats allow 1–256 pixels per side within
+the 64 KiB request limit. Nova keeps the pixels and discards embedded PNG metadata.
+
+Omit the extension from `path`. Nova rejects collisions with existing files and open documents.
+Supply `indexRevision` to require an unchanged pack index. By default the texture opens as a draft.
+Use the returned `documentId` and `revision` with `nova.drafts.save` after review, or request
+`save: true` during creation to save just this new texture. Check `status` for `draft` or `saved`.
+If the save fails with `draftPreserved: true`, inspect that draft before retrying the save.
+
+## Find known textures in the first call
+
+When you know the texture names, include them in `nova.project.info`. For example, a client
+can request one texture by Minecraft ID and one by pack path.
+
+```json
+{"textures": ["nova:item/gem", "assets/nova/textures/item/crown.png"]}
+```
+
+The optional list accepts 1–64 unique textures. The response lists `textures` in request order.
+Each ready entry includes its `assetId` and `documentOpen`. Open textures also include the
+current `revision`, dimensions, active layer, frame and selection under `texture`. The lookup
+leaves the editor tabs unchanged. Use `nova.assets.list` to search when you only know part of a name.
+
+When all entries are ready, copy the returned `targets`, `projectId` and `generation` into
+`nova.texture.adjust_bulk` with your operations. Open documents use their exact revisions.
+Closed textures use `expectedRevision: "current"` and open when the edit runs. If any texture
+is busy or unavailable, Nova omits `targets`. Review the individual statuses before retrying.
+
+## Edit an open texture
+
 Four MCP tools change many pixels of an open texture in one call:
 
 | Tool | Does | Layer | Selection |
 | --- | --- | --- | --- |
-| `nova.texture.put_pixels` | Writes a rectangle of pixels from a palette and index rows | active layer only | clips; partial coverage mixes |
+| `nova.texture.put_pixels` | Writes a rectangle from a PNG or palette and index rows | active layer only | clips; partial coverage mixes |
 | `nova.texture.palette_remap` | Replaces colours that match a list of mappings | any visible layer | clips; partial coverage mixes |
 | `nova.texture.gradient_map` | Recolours pixels by luma through gradient stops | any visible layer | clips; partial coverage mixes |
 | `nova.texture.erase` | Makes a region transparent, like Nova's eraser | active layer only | clips; partial coverage erases partially |
@@ -30,7 +83,7 @@ changes; a result never says an edit was saved. To save, use `nova.drafts.save` 
 | `returnPreview` (optional) | Set to `true` to include a result PNG in the same call. |
 
 Use `nova.asset.open` to get the edit revision for a saved texture that isn't open. Nova adds the
-document to a background tab and records the open in **Review changes**.
+document to a background tab and records the open in **Latest operation**.
 
 **Documents.** Textures up to 256 × 256 pixels and 4 MiB of layer pixels (larger documents return
 `edit_limit`). Animated textures: the edit applies to the active frame. Model documents return
@@ -138,10 +191,14 @@ for the project version by default. Pass `version` or `identity` to select a dif
 - A closed texture defaults to the saved PNG. An explicit `frame` reads a source frame from the
   PNG and its animation metadata. Frame numbers follow source order.
 - Use a `region` of `{x, y, width, height}` to read up to 256 × 256 pixels inside the selected image.
-- With up to 62 colours, `pixels` contains the rectangle, `palette` and `rows` for
+- Set `encoding: "png"` to receive the rectangle plus `pngBase64` in `pixels`. Pass that object
+  to `nova.texture.put_pixels` with the destination handles, or reuse just `pngBase64` in
+  `nova.texture.create_png`. PNGs may contain more than 62 colours. Choose a smaller region
+  if the PNG exceeds 45 KiB before base64 encoding.
+- With the default `encoding: "auto"` and up to 62 colours, `pixels` contains the rectangle, `palette` and `rows` for
   `nova.texture.put_pixels`. Use the output location or set the destination `x` and `y` when copying
   into another texture.
-- With more than 62 colours, `encoding` is `hex`. Each row concatenates eight hex digits
+- In automatic mode with more than 62 colours, `encoding` is `hex`. Each row concatenates eight hex digits
   `RRGGBBAA` per pixel. Read a smaller region if exact hex rows exceed the response budget.
   `colorCount` reports the full count, and `paletteSummary` reports up to 62 colours with their luma
   and pixel counts, sorted darkest first.
@@ -167,7 +224,15 @@ encoding happens after the edit has committed.
 
 ## `nova.texture.put_pixels`
 
-Writes the rectangle `x, y, width, height` from `palette` and `rows`.
+Writes the rectangle `x, y, width, height` from either a static `pngBase64` image or
+`palette` and `rows`. Both formats respect the selection and use a single undo step.
+
+For PNG input, supply raw base64 without a data URL prefix, up to 61,440 characters. The PNG
+must match `width` and `height` exactly. Use `replace` (default) to write all pixels, including
+transparent ones that clear the destination. Use `over` for a decal or highlight that leaves the
+existing layer visible through the transparent areas. Omit `palette` and `rows`.
+
+For indexed input, omit `pngBase64` and supply both `palette` and `rows`.
 
 - `rows` has exactly `height` strings, top to bottom; each has exactly `width` characters, left to
   right.
@@ -358,6 +423,13 @@ and may leave a newly opened tab. The remaining assets still run. Results report
 Cancellation, a project switch or the 30-second deadline stops at an asset boundary and marks the
 remaining targets `not_run`. Earlier commits stay available for individual undo and save.
 
+Set `returnPreview: true` to get a labelled PNG contact sheet in the same response. A completed
+batch shows the first 16 committed textures in request order, skipping rejected targets.
+`preview.assets` lists each tile's path, ID and revision. When `preview.truncated` is true,
+request additional groups with `nova.asset.preview_image`. If the sheet cannot be rendered or
+a revision changed, `previewError` explains why. Check `results` before retrying any edits.
+Stopped batches and batches with no committed textures omit the image.
+
 **Progress.** For `nova.texture.adjust_bulk` and `nova.workflow.execute`, send `_meta.progressToken`
 in the `tools/call` params. Nova then sends `notifications/progress` with that token after each
 target or stage (`progress` counts finished ones, `total` is the number of targets or stages, and
@@ -413,7 +485,7 @@ schemas).
 ```json
 {
   "name": "nova.texture.put_pixels",
-  "description": "Write a rectangle of pixels from a palette in one edit. rows[r] has one character per pixel: a palette index (0-9 = 0..9, a-z = 10..35, A-Z = 36..61) or '.' to keep that pixel. Replaces RGBA exactly unless mode is \"over\". Edits the open document in memory; it is not saved.",
+  "description": "Write one rectangle on the active layer. Supply a static pngBase64 matching width and height OR palette and rows (indices 0-9a-zA-Z, '.' keeps a pixel). PNG transparency clears pixels in replace mode. Use over to composite. One unsaved edit.",
   "annotations": {
     "destructiveHint": false,
     "idempotentHint": true,
@@ -451,7 +523,7 @@ schemas).
         "type": "string"
       },
       "mode": {
-        "description": "replace (default): set each pixel to the palette RGBA exactly; over: composite the palette colour over the pixel.",
+        "description": "replace (default): write RGBA. over: composite onto existing pixels.",
         "enum": [
           "replace",
           "over"
@@ -469,6 +541,10 @@ schemas).
         "maxItems": 62,
         "minItems": 1,
         "type": "array"
+      },
+      "pngBase64": {
+        "maxLength": 61440,
+        "type": "string"
       },
       "projectId": {
         "maxLength": 64,
@@ -524,8 +600,6 @@ schemas).
       "y",
       "width",
       "height",
-      "palette",
-      "rows",
       "generation",
       "projectId",
       "assetId",

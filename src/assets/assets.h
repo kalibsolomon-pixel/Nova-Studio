@@ -3,6 +3,7 @@
 #include "index.h"
 #include <QAbstractItemModel>
 #include <QCache>
+#include <QHash>
 #include <QIcon>
 #include <QSet>
 #include <QThreadPool>
@@ -41,13 +42,17 @@ class AssetModel : public QAbstractItemModel {
     std::unique_ptr<Node> root;
     QMap<QString, Node *> nodes;
     mutable QCache<QString, QIcon> cache{4 * 1024 * 1024};
-    mutable QSet<QString> pending, failed;
+    // A refresh can supersede one file while other workers still have valid recipes.
+    mutable QHash<QString, quint64> pending;
+    mutable quint64 nextIconRequest = 0;
+    mutable QSet<QString> failed;
     mutable bool thumbnailContextFailed = false;
     // Standard icons come from the platform shell and are rescaled per paint unless
     // the same QIcon is reused. Keep one pair for the current application style.
     mutable const QObject *iconStyle = nullptr;
     mutable QIcon directoryIcon, fileIcon;
     const QIcon &standardIcon(bool directory) const;
+    QIcon requestIcon(const QString &path, bool modelIcon) const;
     mutable QThreadPool pool;
     std::shared_ptr<const mc::Library> modelSources;
     // Recipes finished on workers wait for their OpenGL capture, which must run on the
@@ -58,7 +63,6 @@ class AssetModel : public QAbstractItemModel {
     void drainIconQueue() const;
     mutable std::unique_ptr<Metrics> thumbnailMetrics;
     mutable std::unique_ptr<Cube> thumbnailCube;
-    int modelRevision = 0;
     QString project;
     Index sourceIndex;
     QString category;
@@ -87,7 +91,13 @@ class AssetModel : public QAbstractItemModel {
     // Paint-time foreground per RowOrigin (the ui layer supplies live theme tokens).
     void setOriginForeground(std::function<QVariant(int origin)> style) { originForeground = std::move(style); }
     RowOrigin origin(const QString &path) const;
+    const QStringList &files() const { return sourceIndex.files; }
+    int indexGeneration() const { return generation; }
     bool hasDirectory(const QString &path) const { return sourceIndex.directories.contains(path); }
+    bool hasFile(const QString &path) const { return sourceIndex.records.contains(path); }
+    // Uses the same bounded cache as DecorationRole, even for files outside
+    // the category currently shown in the asset browser.
+    QIcon assetIcon(const QString &path) const;
     ~AssetModel() override;
     void setIndex(const Index &index, const QString &rootPath);
     void applyIndex(const Index &index, const QStringList &changed);
@@ -105,5 +115,7 @@ class AssetModel : public QAbstractItemModel {
     int rowCount(const QModelIndex &parent = {}) const override;
     int columnCount(const QModelIndex & = {}) const override { return 1; }
     QVariant data(const QModelIndex &index, int role) const override;
+  signals:
+    void assetIconReady(const QString &path);
 };
 } // namespace nova

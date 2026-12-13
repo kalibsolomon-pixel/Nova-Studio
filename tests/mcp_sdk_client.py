@@ -909,6 +909,14 @@ async def phase2(client: ClientSession, wire) -> dict:
     capabilities = await client.call_tool("nova.edit.capabilities", {"generation": scope["generation"], "assetId": row["assetId"]})
     assert set(names) <= set(capabilities.structuredContent["tools"]), capabilities.structuredContent["tools"]
     revision = capabilities.structuredContent["document"]["revision"]
+    known = await client.call_tool("nova.project.info", {
+        "textures": ["nova:item/plain", "assets/nova/textures/item/second.png"]})
+    assert not known.isError, known
+    selected = known.structuredContent
+    assert selected["targets"][0] == {"assetId": row["assetId"], "expectedRevision": revision}
+    assert selected["targets"][1]["expectedRevision"] == "current"
+    assert selected["textures"][0]["texture"]["activeLayer"] == capabilities.structuredContent["document"]["activeLayer"]
+    assert json.loads(known.content[0].text)["targets"] == selected["targets"]
     target = {**scope, "assetId": row["assetId"]}
     edits = [
         ("nova.texture.put_pixels", {"x": 0, "y": 0, "width": 4, "height": 2, "palette": ["#ff0000", "#00ff0080"],
@@ -1168,6 +1176,16 @@ async def phase3(client: ClientSession) -> dict:
     rows = decoded["pixels"]["rows"]
     assert len(rows) == 8 and all(len(row) == 64 for row in rows), rows
     assert len({row[i:i + 8] for row in rows for i in range(0, 64, 8)}) == 64, rows
+    png_read = await client.call_tool("nova.texture.read", {
+        **scope, "assetId": "vanilla:assets/minecraft/textures/gui/big.png", "encoding": "png",
+        "region": {"x": 0, "y": 0, "width": 8, "height": 8}})
+    assert not png_read.isError, png_read
+    native = png_read.structuredContent
+    assert native["encoding"] == "png" and native["colorCount"] == 64, native
+    assert native["paletteSummary"] == decoded["paletteSummary"]
+    png = base64.b64decode(native["pixels"]["pngBase64"], validate=True)
+    assert decode_png(png, 8, 8) == [
+        tuple(bytes.fromhex(row[i:i + 8])) for row in rows for i in range(0, 64, 8)]
     metadata = await client.call_tool("nova.vanilla.texture", {**scope, "version": version, "path": path, "include": "metadata"})
     assert not metadata.isError and not [item for item in metadata.content if item.type == "image"], metadata
     errors = {
@@ -1239,7 +1257,7 @@ async def main() -> None:
             assert initialized.protocolVersion == "2025-11-25"
             assert initialized.capabilities.tools is not None
             tools = await client.list_tools()
-            assert len(tools.tools) == 49
+            assert len(tools.tools) == 50
             # The SDK parses the complete annotations; only the two saves are destructive.
             for tool in tools.tools:
                 assert tool.annotations.title and tool.annotations.openWorldHint is False, tool.name

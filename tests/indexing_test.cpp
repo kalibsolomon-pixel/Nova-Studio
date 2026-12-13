@@ -3,6 +3,7 @@
 #include "window.h"
 #include <QAbstractItemModelTester>
 #include <QComboBox>
+#include <QMenu>
 #include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QtTest>
@@ -103,6 +104,161 @@ class IndexingTests : public QObject {
         monitor.simulateOverflow();
         QCOMPARE(uncertain.count(), 1);
         monitor.stop();
+    }
+    void searchRevealsMatchesInBothViewsAndRestoresLocation() {
+        QTemporaryDir pack, settings;
+        const QString stone = "assets/nova/textures/block/stone.png";
+        const QString apple = "assets/nova/textures/item/apple.png";
+        for (const auto &path : {stone, apple}) {
+            QVERIFY(QDir().mkpath(QFileInfo(pack.filePath(path)).absolutePath()));
+            file(pack.filePath(path));
+        }
+        qApp->setProperty("settingsFile", settings.filePath("settings.ini"));
+        QElapsedTimer time;
+        time.start();
+        nova::Window window(pack.path(), {}, time);
+        window.show();
+        QVERIFY(QTest::qWaitForWindowActive(&window));
+        auto tree = window.findChild<QTreeView *>("assetTree");
+        auto grid = window.findChild<QListView *>("assetGrid");
+        auto search = window.findChild<QLineEdit *>("assetSearch");
+        auto category = window.findChild<QComboBox *>("assetCategory");
+        auto crumb = window.findChild<QLabel *>("assetBreadcrumb");
+        auto empty = window.findChild<QLabel *>("assetGridEmptyState");
+        auto up = window.findChild<QToolButton *>("assetParent");
+        QTRY_VERIFY(window.activeCanvas());
+        QTRY_COMPARE(tree->currentIndex().data(Qt::UserRole).toString(), stone);
+        auto previous = window.findChild<QToolButton *>("previousAssetMatch");
+        auto next = window.findChild<QToolButton *>("nextAssetMatch");
+        QVERIFY(previous->isHidden() && next->isHidden());
+        search->setFocus();
+        search->setText(".png");
+        QVERIFY(previous->isVisible() && next->isVisible());
+        QTest::keyClick(search, Qt::Key_Down);
+        QCOMPARE(tree->currentIndex().data(Qt::UserRole).toString(), apple);
+        QTest::keyClick(search, Qt::Key_Down);
+        QCOMPARE(tree->currentIndex().data(Qt::UserRole).toString(), stone);
+        QTest::keyClick(search, Qt::Key_Up);
+        QCOMPARE(tree->currentIndex().data(Qt::UserRole).toString(), apple);
+        window.findChild<QPushButton *>("assetModeGrid")->click();
+        auto slider = window.findChild<QSlider *>("thumbnailSize");
+        auto sizeLabel = window.findChild<QLabel *>("thumbnailSizeLabel");
+        QVERIFY(slider->isVisible() && sizeLabel->isVisible());
+        slider->setValue(96);
+        QCOMPARE(sizeLabel->text(), "96 px");
+        QCOMPARE(grid->iconSize(), QSize(96, 96));
+        QCOMPARE(grid->currentIndex().data(Qt::UserRole).toString(), apple);
+        previous->click();
+        QCOMPARE(grid->currentIndex().data(Qt::UserRole).toString(), stone);
+        next->click();
+        QCOMPARE(grid->currentIndex().data(Qt::UserRole).toString(), apple);
+        QCOMPARE(window.focusWidget(), search);
+        QTest::keyClick(search, Qt::Key_Escape);
+        QCOMPARE(grid->currentIndex().data(Qt::UserRole).toString(), stone);
+        search->setFocus();
+        search->setText("NoVa:item/apple");
+        QCOMPARE(grid->currentIndex().data(Qt::UserRole).toString(), apple);
+        search->setText("another:item/apple");
+        QVERIFY(!grid->currentIndex().isValid());
+        search->setText("nova:item/app.*");
+        QVERIFY(!grid->currentIndex().isValid());
+        search->setText('"' + QDir::toNativeSeparators(pack.filePath(apple)) + '"');
+        QCOMPARE(tree->currentIndex().data(Qt::UserRole).toString(), apple);
+        search->setText(pack.path() + "-backup/" + apple);
+        QVERIFY(!tree->currentIndex().isValid());
+        search->setText(R"(item\APPLE)");
+        QCOMPARE(tree->currentIndex().data(Qt::UserRole).toString(), apple);
+        QCOMPARE(grid->currentIndex().data(Qt::UserRole).toString(), apple);
+        QCOMPARE(crumb->text(), "item");
+        QCOMPARE(grid->rootIndex(), grid->currentIndex().parent());
+        QVERIFY(window.activeCanvas()->document->path.endsWith(stone));
+        // Inspect the context menu without writing to the desktop clipboard.
+        QTRY_VERIFY(grid->visualRect(grid->currentIndex()).isValid());
+        QString copyId;
+        QTimer::singleShot(0, &window, [&] {
+            auto menu = qobject_cast<QMenu *>(QApplication::activePopupWidget());
+            if (menu) {
+                if (auto copy = menu->findChild<QAction *>("copyMinecraftId"))
+                    copyId = copy->statusTip();
+                menu->close();
+            }
+        });
+        emit grid->customContextMenuRequested(grid->visualRect(grid->currentIndex()).center());
+        QCOMPARE(copyId, "nova:item/apple");
+        search->setText("no-such-asset");
+        QVERIFY(!empty->isHidden());
+        QVERIFY(!next->isEnabled() && !previous->isEnabled());
+        QVERIFY(!grid->currentIndex().isValid());
+        QTest::keyClick(search, Qt::Key_Escape);
+        QVERIFY(search->text().isEmpty());
+        QVERIFY(empty->isHidden());
+        QCOMPARE(crumb->text(), "block");
+        QCOMPARE(grid->currentIndex().data(Qt::UserRole).toString(), stone);
+        category->setCurrentText("Models");
+        QVERIFY(!empty->isHidden() && up->isHidden());
+        category->setCurrentText("Items");
+        QVERIFY(empty->isHidden());
+        QCOMPARE(crumb->text(), "Items");
+        search->setText("apple");
+        QTest::keyClick(search, Qt::Key_Return);
+        QTRY_VERIFY(window.activeCanvas()->document->path.endsWith(apple));
+        category->setCurrentIndex(0);
+        search->clear();
+        QCOMPARE(crumb->text(), "item");
+        up->click();
+        QCOMPARE(crumb->text(), "textures");
+        QCOMPARE(grid->currentIndex().data(Qt::UserRole).toString(), "assets/nova/textures/item");
+        search->setText("apple");
+        QCOMPARE(grid->currentIndex().data(Qt::UserRole).toString(), apple);
+        search->clear();
+        QCOMPARE(grid->currentIndex().data(Qt::UserRole).toString(), "assets/nova/textures/item");
+        search->setText("missing");
+        category->setCurrentText("Models");
+        // Reveal a background tab with a hidden panel and an unrelated filter.
+        auto dock = window.findChild<QDockWidget *>("assets");
+        auto bar = window.findChild<QTabBar *>("documentTabs");
+        QCOMPARE(bar->count(), 2);
+        dock->hide();
+        copyId.clear();
+        QTimer::singleShot(0, &window, [&] {
+            auto menu = qobject_cast<QMenu *>(QApplication::activePopupWidget());
+            if (!menu)
+                return;
+            if (auto copy = menu->findChild<QAction *>("copyMinecraftId"))
+                copyId = copy->statusTip();
+            auto reveal = menu->findChild<QAction *>("revealTabInAssets");
+            if (reveal && reveal->isEnabled()) {
+                menu->setActiveAction(reveal);
+                QTest::keyClick(menu, Qt::Key_Return);
+            } else
+                menu->close();
+        });
+        emit bar->customContextMenuRequested(bar->tabRect(0).center());
+        QCOMPARE(copyId, "nova:block/stone");
+        QVERIFY(dock->isVisible());
+        QVERIFY(search->text().isEmpty());
+        QCOMPARE(category->currentIndex(), 0);
+        QCOMPARE(grid->currentIndex().data(Qt::UserRole).toString(), stone);
+        QCOMPARE(crumb->text(), "block");
+        QVERIFY(window.activeCanvas()->document->path.endsWith(apple));
+        auto parents = up->menu();
+        emit parents->aboutToShow();
+        QCOMPARE(parents->actions().size(), 4);
+        QCOMPARE(parents->actions().first()->text(), "textures");
+        QCOMPARE(parents->actions().last()->text(), "Project");
+        parents->actions().at(1)->trigger();
+        QCOMPARE(crumb->text(), "nova");
+        QCOMPARE(grid->currentIndex().data(Qt::UserRole).toString(), "assets/nova/textures");
+        window.findChild<QPushButton *>("assetModeTree")->click();
+        QVERIFY(!sizeLabel->isVisible() && !slider->isVisible());
+        search->setText("missing");
+        category->setCurrentText("Models");
+        window.findChild<QAction *>("closeProjectCommand")->trigger();
+        QVERIFY(search->text().isEmpty());
+        QCOMPARE(category->currentIndex(), 0);
+        QVERIFY(crumb->isHidden() && up->isHidden());
+        QVERIFY(empty->text().contains("No resource pack open"));
+        QVERIFY(window.close());
     }
     void liveUpdatesAndSwitching() {
         QTemporaryDir tmp, other;

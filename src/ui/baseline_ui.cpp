@@ -665,7 +665,7 @@ void Window::offerResetRecovery(const QStringList &interrupted) {
 }
 
 // ------------------------------------------------------------------ documents
-bool Window::openBaselineTexture(const QString &relative, bool activate) {
+bool Window::openBaselineTexture(const QString &relative, bool activate, int position) {
     const auto path = project + '/' + relative;
     for (int i = 0; i < tabs->count(); ++i)
         if (tabPath(tabs->widget(i)) == path) {
@@ -700,7 +700,7 @@ bool Window::openBaselineTexture(const QString &relative, bool activate) {
     const auto version = baseline.ref->version;
     QApplication::setOverrideCursor(Qt::BusyCursor);
     auto watcher = new QFutureWatcher<Bytes>(this);
-    connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, relative, generation, version, activate] {
+    connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, relative, generation, version, activate, position] {
         QApplication::restoreOverrideCursor();
         const auto bytes = watcher->result();
         watcher->deleteLater();
@@ -727,6 +727,8 @@ bool Window::openBaselineTexture(const QString &relative, bool activate) {
         baselineDocs.insert(doc->id());
         auto previous = tabs->currentWidget();
         showTextureDocument(doc);
+        if (position >= 0)
+            tabs->tabBar()->moveTab(tabs->currentIndex(), std::min(position, tabs->count() - 1));
         if (!activate && previous)
             tabs->setCurrentWidget(previous);
         metrics.count("baseline_documents_opened", 1);

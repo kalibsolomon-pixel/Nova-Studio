@@ -208,7 +208,8 @@ int main(int argc, char **argv) {
             reply(message["id"], {{"protocolVersion", 1}, {"agentInfo", QJsonObject{{"name", "fake-acp-agent"}, {"version", "1"}}},
                                   {"agentCapabilities", QJsonObject{
                                       {"loadSession", !app.arguments().contains("--no-load")},
-                                      {"promptCapabilities", QJsonObject{{"image", false}, {"embeddedContext", false}}},
+                                      {"promptCapabilities", QJsonObject{{"image", app.arguments().contains("--images")},
+                                                                         {"embeddedContext", false}}},
                                       {"sessionCapabilities", QJsonObject{{"close", QJsonObject{}}}}}},
                                   {"authMethods", methods}});
         } else if (method == "authenticate" && params["methodId"] == "fake-sign-in") {
@@ -256,7 +257,76 @@ int main(int argc, char **argv) {
             if (!text.startsWith("Please "))
                 update(session, {{"sessionUpdate", "agent_thought_chunk"},
                                  {"content", QJsonObject{{"type", "text"}, {"text", "Thinking about: " + text.left(40)}}}});
-            if (text.startsWith("call ") && !servers.empty()) {
+            if (text.contains("Draw a 16 × 16 overlay") && text.contains("Do not call tools.") && blocks.size() == 1) {
+                update(session, {{"sessionUpdate", "agent_message_chunk"},
+                                 {"content", QJsonObject{{"type", "image"}, {"mimeType", "image/png"},
+                                                          {"data", qEnvironmentVariable("FAKE_ACP_OVERLAY")}}}});
+            } else if (text.contains("variant of the attached chat preview")) {
+                const auto extra = blocks.last().toObject()["text"].toString();
+                const auto art = QJsonDocument::fromJson(extra.section('\n', 1).toUtf8()).object();
+                const auto palette = art["palette"].toArray();
+                const bool ok = blocks.size() == 2 && text.contains("Do not call tools.") && text.contains("Add a gold edge") &&
+                    art["width"] == 3 && art["height"] == 2 && palette.contains("#0000ff") &&
+                    art["rows"].toArray() == QJsonArray{"010", "111"};
+                say(session, ok ? "{\"palette\":[\"#0000FF\",\"#EEC330\"],\"rows\":[\"101\",\"000\"]}" : "Wrong variant source");
+            } else if (text.contains("attached pixels from plain.png") && app.arguments().contains("--images")) {
+                const auto image = blocks.last().toObject();
+                const bool ok = blocks.size() == 2 && image["type"] == "image" && image["mimeType"] == "image/png" &&
+                    image["data"].toString() == qEnvironmentVariable("FAKE_ACP_EXPECT_PNG") && image.size() == 3;
+                say(session, ok ? "{\"palette\":[\"#2244DD\"],\"rows\":[\".0.\",\"000\"]}" : "PNG mismatch");
+            } else if (text.contains("attached pixels from plain.png")) {
+                const auto attachment = blocks.last().toObject()["text"].toString();
+                const auto pixels = QJsonDocument::fromJson(attachment.section('\n', 1).toUtf8()).object();
+                const auto rows = pixels["rows"].toArray();
+                const auto palette = pixels["palette"].toArray();
+                const bool ok = blocks.size() == 2 && attachment.startsWith("Reference only.") &&
+                    rows.size() == 16 && rows.first().toString() == "0111111111111111" &&
+                    palette.size() == 2 && palette.first() == "#0000ff" && !pixels.contains("path");
+                say(session, ok ? "{\"palette\":[\"#0000FF\"],\"rows\":[\".0.\",\"000\"]}" : "Unexpected reference");
+            } else if (text.contains("Invert my two picks") && !servers.empty()) {
+                const auto extra = blocks.last().toObject()["text"].toString();
+                const auto context = QJsonDocument::fromJson(extra.mid(extra.indexOf('{')).toUtf8()).object();
+                const QJsonObject args{{"generation", context["generation"]}, {"projectId", context["projectId"]},
+                    {"returnPreview", text.contains("returnPreview=true")},
+                    {"targets", context["targets"]}, {"operations", QJsonArray{QJsonObject{{"command", "invert"}}}}};
+                const auto result = servers.front().call("tools/call", {{"name", "nova.texture.adjust_bulk"},
+                                                                          {"arguments", args}});
+                const bool ok = !result["result"].toObject()["isError"].toBool() &&
+                    result["result"].toObject()["content"].toArray().size() == 2;
+                say(session, ok ? "PICKS ADJUSTED" : "RESULT error " + QString::fromUtf8(QJsonDocument(result).toJson()));
+            } else if (text.contains("Nova supplies the palette locally.") && blocks.size() == 1) {
+                if (text.contains("Private project palette") || !text.contains("[\"#3288BBA0\",\"#040506\"]"))
+                    say(session, "Unexpected palette");
+                else
+                    say(session, "{\"rows\":[\".0.\",\"010\"]}");
+            } else if (text.contains("attached pack style notes") && blocks.size() == 2) {
+                const auto style = blocks.last().toObject()["text"].toString();
+                if (style.contains("Amber windows") && style.contains("never grant permissions") &&
+                    !style.contains("never-attach-this"))
+                    say(session, "{\"palette\":[\"#AA9933\"],\"rows\":[\".0.\",\"000\"]}");
+                else
+                    say(session, "Unexpected notes");
+            } else if (text.contains("Send mismatched dimensions")) {
+                say(session, "{\"palette\":[\"#114411\"],\"rows\":[\"00\"]}");
+            } else if (text.contains("Send the PNG in JSON") && text.contains("pngBase64") && text.contains("Do not call tools.")) {
+                const auto png = qEnvironmentVariable("FAKE_ACP_DRAWING_PNG");
+                say(session, "```json\n{\"pngBase64\":\"" + png.left(23));
+                say(session, png.mid(23) + "\"}\n```");
+            } else if (text.contains("Do not call tools.") && blocks.size() == 1) {
+                say(session, "{\"palette\":[\"#3288BBA0\"],");
+                say(session, "\"rows\":[\".0.\",\"000\"]}");
+            } else if (text.startsWith("Create 3 × 2 pixel art for nova:block/gem.") && !servers.empty()) {
+                // Use only the handles sent with the prepared task. No project.info round trip.
+                const auto extra = blocks.last().toObject()["text"].toString();
+                const auto context = QJsonDocument::fromJson(extra.mid(extra.indexOf('{')).toUtf8()).object();
+                const QJsonObject drawing{{"generation", context["generation"]}, {"projectId", context["projectId"]},
+                    {"namespace", "nova"}, {"path", "block/gem"}, {"palette", QJsonArray{"#112233"}},
+                    {"rows", QJsonArray{".0.", "000"}}, {"save", text.contains("save=true")}};
+                const auto result = servers.front().call("tools/call", {{"name", "nova.texture.create_png"},
+                                                                         {"arguments", drawing}});
+                const bool ok = result.contains("result") && !result["result"].toObject()["isError"].toBool();
+                say(session, ok ? "RESULT ok" : "RESULT error " + QString::fromUtf8(QJsonDocument(result).toJson()));
+            } else if (text.startsWith("call ") && !servers.empty()) {
                 // The request below is built from the schemas read at session start; without them
                 // the scope arguments are missing and Nova rightly rejects the call. Say why.
                 if (!servers.front().setupProblem.isEmpty())

@@ -8,6 +8,7 @@
 #include "project.h"
 #include "project_config.h"
 #include "recovery.h"
+#include "search.h"
 #include "theme.h"
 #include "window.h"
 #include "vanilla/cache.h"
@@ -372,6 +373,8 @@ class BaselineGuiTests : public QObject {
         QCOMPARE(int(std::count_if(all.begin(), all.end(), [](const QString &p) { return p.endsWith(".png"); })), 400 + 4 + 1);
         // Thumbnails: the vanilla row from the cache, the override from the project.
         QTRY_COMPARE(centre(m->data(m->indexFor(stone), Qt::DecorationRole).value<QIcon>()), seedColor(1));
+        // The first square frame fills the icon, even with a separately hashed metadata file.
+        QTRY_COMPARE(centre(m->assetIcon(QString(P) + "block/water_still.png")), seedColor(4));
         QTRY_COMPARE(centre(m->data(m->indexFor(QString(P) + "block/b001.png"), Qt::DecorationRole).value<QIcon>()),
                      seedColor(101));
         auto label = window->findChild<QLabel *>("baselineStatus");
@@ -379,17 +382,45 @@ class BaselineGuiTests : public QObject {
         // The synthetic entry is texture-only (schema 1): it keeps working, with the update hint.
         QCOMPARE(label->text(), QString("Baseline: Vanilla Java 1.21.11 · textures only"));
         QVERIFY(label->toolTip().contains("Update baseline to add vanilla models"));
-        // Opening a vanilla texture writes nothing.
-        auto doc = openAndWait(*window, stone);
+        // Search sees the same merged assets as the tree, with one copy per path.
+        const auto search = window->searchIndex();
+        using Scope = SearchIndex::Scope;
+        const auto vanilla = search.query("minecraft:block/stone", 10, Scope::Textures);
+        QVERIFY(!vanilla.isEmpty() && vanilla.first().vanilla);
+        QCOMPARE(vanilla.first().asset, stone);
+        QCOMPARE(search.assets.count(QString(P) + "block/b001.png"), 1);
+        QVERIFY(search.query("b001.png", 10, Scope::Vanilla).isEmpty());
+        QVERIFY(search.query("custom.png", 10, Scope::Vanilla).isEmpty());
+        SearchDialog dialog(search, window.get(), Scope::Vanilla);
+        auto query = dialog.findChild<QLineEdit *>("commandQuery");
+        QCOMPARE(dialog.findChild<QComboBox *>("searchScope")->currentText(), "Vanilla textures");
+        query->setText("stone.png");
+        QVERIFY(dialog.findChild<QLabel *>("searchDetail")->text().contains("Vanilla"));
+        QTest::keyClick(query, Qt::Key_Return);
+        QVERIFY(dialog.chosen);
+        dialog.chosen();
+        QTRY_VERIFY_WITH_TIMEOUT(window->activeCanvas() && window->activeCanvas()->document->path == root + '/' + stone,
+                                 10000);
+        auto doc = window->activeCanvas()->document;
         QVERIFY(doc);
         QVERIFY(!doc->revision().exists);
         QVERIFY(EditorTestAccess::backed(*window, *doc));
         QVERIFY(!doc->modified());
         QCOMPARE(doc->image.pixelColor(3, 3), seedColor(1));
         QCOMPARE(EditorTestAccess::origin(*window), QString("Vanilla Java 1.21.11 (not in project)"));
+        auto tabs = window->findChild<QTabWidget *>("editorTabs");
+        const int position = tabs->currentIndex();
         auto water = openAndWait(*window, QString(P) + "block/water_still.png");
         QVERIFY(water && water->animated());
         QVERIFY(!water->modified());
+        emit tabs->tabCloseRequested(position);
+        auto reopen = window->findChild<QAction *>("reopenClosedTab");
+        QVERIFY(reopen && reopen->isEnabled());
+        reopen->trigger();
+        QTRY_VERIFY_WITH_TIMEOUT(window->activeCanvas() && window->activeCanvas()->document->path == doc->path, 10000);
+        QCOMPARE(tabs->currentIndex(), position);
+        QVERIFY(EditorTestAccess::backed(*window, *window->activeCanvas()->document));
+        QVERIFY(!reopen->isEnabled());
         QTest::qWait(300);
         QCOMPARE(tree(root), before);
         // MCP sees project files only: no baseline row, no provisional entry for open vanilla documents.
@@ -416,6 +447,7 @@ class BaselineGuiTests : public QObject {
         window = open(root);
         ready(*window);
         const auto heart = QString(P) + "gui/sprites/hud/heart.png";
+        QCOMPARE(window->searchIndex().query("heart.png", 10, SearchIndex::Scope::Vanilla).size(), 1);
         QVERIFY(!QFileInfo::exists(root + '/' + P + "gui"));
         auto doc = openAndWait(*window, heart);
         QVERIFY(doc);
@@ -434,6 +466,9 @@ class BaselineGuiTests : public QObject {
         QVERIFY(doc->revision().exists && !doc->modified());
         QCOMPARE(loadPng(root + '/' + heart).pixelColor(2, 2), QColor(250, 1, 2));
         QTRY_COMPARE_WITH_TIMEOUT(origin(*window, heart), int(AssetModel::OverrideRow), 10000);
+        const auto updated = window->searchIndex();
+        QVERIFY(updated.query("heart.png", 10, SearchIndex::Scope::Vanilla).isEmpty());
+        QCOMPARE(updated.assets.count(heart), 1);
         QVERIFY(EditorTestAccess::collection(*window).records.contains(heart));
         QCOMPARE(EditorTestAccess::origin(*window), QString("Override of vanilla Java 1.21.11"));
         QTRY_COMPARE(centre(model(*window)->data(model(*window)->indexFor(heart), Qt::DecorationRole).value<QIcon>()),

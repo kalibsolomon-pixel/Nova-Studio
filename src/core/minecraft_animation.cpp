@@ -22,6 +22,21 @@ bool integer(const QJsonValue &value, int minimum, int *out) {
 bool supportedAnimationTarget(const QString &target) {
     return target == "1.21.11" || target == "26.1" || target == "26.3";
 }
+QImage decodeMinecraftSheet(QByteArray bytes, QString *error) {
+    QBuffer buffer(&bytes);
+    buffer.open(QIODevice::ReadOnly);
+    QImageReader reader(&buffer, "PNG");
+    const auto size = reader.size();
+    if (size.isEmpty() || size.width() > 32768 || size.height() > 32768 ||
+        qint64(size.width()) * size.height() * 4 > Document::PixelLimit) {
+        fail(error, "Spritesheet exceeds decoded image limits");
+        return {};
+    }
+    auto image = reader.read();
+    if (image.isNull())
+        fail(error, "Spritesheet is not a readable PNG");
+    return image.convertToFormat(QImage::Format_RGBA8888);
+}
 QSize minecraftFrameSize(QSize sheet, const QJsonObject &animation, QString *error) {
     auto reject = [&](const QString &message) -> QSize {
         fail(error, message);
@@ -56,18 +71,12 @@ bool parseAnimation(const QImage &sheet, const QJsonObject &metadata, const QStr
     if (frameSize.isEmpty())
         return false;
     const int width = frameSize.width(), height = frameSize.height();
-    int ticks = 1;
     const qint64 columns = sheet.width() / width, rows = sheet.height() / height, count = columns * rows;
     if (count < 1 || count > limits.sourceFrames || qint64(width) * height * 4 * (count + 1) > limits.decodedBytes)
         return fail(error, "Spritesheet exceeds frame or decoded-memory limits");
-    if (object.contains("frametime") && !integer(object["frametime"], 1, &ticks)) return fail(error, "frametime must be a positive integer");
-    if (object.contains("interpolate") && !object["interpolate"].isBool()) return fail(error, "interpolate must be a boolean");
     AnimationState state;
     state.enabled = true;
     state.target = target;
-    state.defaultTicks = ticks;
-    state.interpolate = object["interpolate"].toBool();
-    state.metadata = metadata;
     for (int i = 0; i < count; ++i) {
         SourceFrame frame;
         frame.name = QString("Frame %1").arg(i + 1);
@@ -81,6 +90,31 @@ bool parseAnimation(const QImage &sheet, const QJsonObject &metadata, const QStr
         frame.layers.push_back(std::move(layer));
         state.frames.push_back(std::move(frame));
     }
+    if (!applyAnimationMetadata(state, sheet.size(), metadata, error, limits))
+        return false;
+    state.active = state.entries.front().frame;
+    *out = std::move(state);
+    return true;
+}
+bool applyAnimationMetadata(AnimationState &state, QSize sheet, const QJsonObject &metadata, QString *error,
+                            const AnimationLimits &limits) {
+    if (!metadata["animation"].isObject())
+        return fail(error, "Add an animation object to the metadata.");
+    const auto object = metadata["animation"].toObject();
+    const auto size = minecraftFrameSize(sheet, object, error);
+    if (size.isEmpty())
+        return false;
+    const auto count = int(state.frames.size());
+    if (count < 1 || count > limits.sourceFrames || state.frames.front().layers.empty() ||
+        size != state.frames.front().layers.front().pixels.size() ||
+        qint64(sheet.width() / size.width()) * (sheet.height() / size.height()) != count)
+        return fail(error, "Metadata dimensions must match the editable frames. Use image operations to resize them.");
+    int ticks = 1;
+    if (object.contains("frametime") && !integer(object["frametime"], 1, &ticks))
+        return fail(error, "frametime must be a positive integer");
+    if (object.contains("interpolate") && !object["interpolate"].isBool())
+        return fail(error, "interpolate must be a boolean");
+    std::vector<PlaybackEntry> entries;
     if (object.contains("frames")) {
         if (!object["frames"].isArray() || object["frames"].toArray().isEmpty() ||
             object["frames"].toArray().size() > limits.playbackEntries)
@@ -96,12 +130,16 @@ bool parseAnimation(const QImage &sheet, const QJsonObject &metadata, const QStr
                     (item.contains("time") && !integer(item["time"], 1, &duration)))
                     return fail(error, "Frame objects require a nonnegative index and positive time");
             } else if (!integer(entry, 0, &index)) return fail(error, "Frame index must be a nonnegative integer");
-            if (index >= count) return fail(error, "Playback index exceeds available source frames");
-            state.entries.push_back({state.frames[size_t(index)].id, duration});
+            if (index >= count)
+                return fail(error, QString("Playback entry %1 uses frame index %2. Use an index from 0 to %3.")
+                                       .arg(entries.size() + 1).arg(index).arg(count - 1));
+            entries.push_back({state.frames[size_t(index)].id, duration});
         }
-    } else for (const auto &frame : state.frames) state.entries.push_back({frame.id, 0});
-    state.active = state.entries.front().frame;
-    *out = std::move(state);
+    } else for (const auto &frame : state.frames) entries.push_back({frame.id, 0});
+    state.entries = std::move(entries);
+    state.defaultTicks = ticks;
+    state.interpolate = object["interpolate"].toBool();
+    state.metadata = metadata;
     return true;
 }
 bool Document::importAnimation(const QImage &sheet, const QJsonObject &metadata,
@@ -119,16 +157,9 @@ std::shared_ptr<Document> openMinecraftAnimation(const QString &path, const QStr
     QJsonParseError parse;
     auto json = QJsonDocument::fromJson(metadata.readAll(), &parse);
     if (parse.error != QJsonParseError::NoError || !json.isObject()) { fail(error, "Invalid animation JSON: " + parse.errorString()); return {}; }
-    // Check dimensions and decoded allocation before Qt decompresses the spritesheet.
-    // Decode from memory so the spritesheet is not held open while it decompresses.
-    auto sheetBytes = readFileBytes(path, 256LL * 1024 * 1024);
-    QBuffer sheetBuffer(&sheetBytes);
-    sheetBuffer.open(QIODevice::ReadOnly);
-    QImageReader reader(&sheetBuffer, "PNG");
-    const auto size = reader.size();
-    if (!size.isValid() || size.width() > 32768 || size.height() > 32768 ||
-        qint64(size.width()) * size.height() * 4 > Document::PixelLimit) { fail(error, "Spritesheet exceeds decoded image limits"); return {}; }
-    auto sheet = reader.read().convertToFormat(QImage::Format_RGBA8888);
+    const auto sheet = decodeMinecraftSheet(readFileBytes(path, 256LL * 1024 * 1024), error);
+    if (sheet.isNull())
+        return {};
     auto doc = std::make_shared<Document>(path, QImage(1, 1, QImage::Format_RGBA8888));
     if (!doc->importAnimation(sheet, json.object(), target, error)) return {};
     if (!pngBefore.sameContent(Revision::read(path)) || !metaBefore.sameContent(Revision::read(path + ".mcmeta"))) {
@@ -157,31 +188,14 @@ AnimationExport planAnimationExport(const Document &document, int columns, const
     result.sheet = QImage(int(width), int(height), QImage::Format_RGBA8888);
     if (result.sheet.isNull()) { fail(error, "Spritesheet allocation failed"); return {}; }
     result.sheet.fill(Qt::transparent);
-    QHash<QUuid, int> indices;
     for (int i = 0; i < int(state.frames.size()); ++i) {
         const auto &frame = state.frames[size_t(i)];
-        indices[frame.id] = i;
         auto pixels = document.frameComposite(frame.id);
         for (int y = 0; y < size.height(); ++y)
             std::memcpy(result.sheet.scanLine((i / columns) * size.height() + y) + (i % columns) * size.width() * 4,
                         pixels.constScanLine(y), size_t(size.width()) * 4);
     }
-    QJsonArray entries;
-    for (const auto &entry : state.entries) {
-        if (entry.ticks) entries.append(QJsonObject{{"index", indices[entry.frame]}, {"time", entry.ticks}});
-        else entries.append(indices[entry.frame]);
-    }
-    result.metadata = state.metadata;
-    auto animation = result.metadata["animation"].toObject();
-    for (auto key = animation.begin(); key != animation.end(); ++key)
-        if (!QStringList{"width", "height", "frames", "frametime", "interpolate"}.contains(key.key()))
-            result.diagnostics.append("Preserved unrecognized animation field: " + key.key());
-    animation["width"] = size.width();
-    animation["height"] = size.height();
-    animation["frametime"] = state.defaultTicks;
-    animation["interpolate"] = state.interpolate;
-    animation["frames"] = entries;
-    result.metadata["animation"] = animation;
+    result.metadata = minecraftAnimationMetadata(state, size, &result.diagnostics);
     result.mcmeta = QJsonDocument(result.metadata).toJson(QJsonDocument::Indented);
     QBuffer buffer(&result.png);
     buffer.open(QIODevice::WriteOnly);
@@ -190,6 +204,28 @@ AnimationExport planAnimationExport(const Document &document, int columns, const
     }
     result.diagnostics.append("Format profile: Java " + target + "; runtime animation depends on the target atlas and asset type.");
     return result;
+}
+QJsonObject minecraftAnimationMetadata(const AnimationState &state, QSize size, QStringList *diagnostics) {
+    QHash<QUuid, int> indices;
+    for (int i = 0; i < int(state.frames.size()); ++i)
+        indices.insert(state.frames[size_t(i)].id, i);
+    QJsonArray entries;
+    for (const auto &entry : state.entries) {
+        if (entry.ticks) entries.append(QJsonObject{{"index", indices[entry.frame]}, {"time", entry.ticks}});
+        else entries.append(indices[entry.frame]);
+    }
+    auto metadata = state.metadata;
+    auto animation = metadata["animation"].toObject();
+    for (auto key = animation.begin(); key != animation.end(); ++key)
+        if (diagnostics && !QStringList{"width", "height", "frames", "frametime", "interpolate"}.contains(key.key()))
+            diagnostics->append("Preserved unrecognized animation field: " + key.key());
+    animation["width"] = size.width();
+    animation["height"] = size.height();
+    animation["frametime"] = state.defaultTicks;
+    animation["interpolate"] = state.interpolate;
+    animation["frames"] = entries;
+    metadata["animation"] = animation;
+    return metadata;
 }
 QImage interpolateFrames(const QImage &from, const QImage &to, double fraction) {
     if (from.size() != to.size() || from.format() != QImage::Format_RGBA8888 || to.format() != from.format()) return from;

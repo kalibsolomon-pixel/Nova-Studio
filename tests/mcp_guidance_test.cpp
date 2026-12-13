@@ -90,13 +90,16 @@ class GuidanceTest : public QObject {
             names << prompt["name"].toString();
             QVERIFY(!prompt["title"].toString().isEmpty() && !prompt["description"].toString().isEmpty());
         }
-        QCOMPARE(names, (QStringList{"retexture", "audit-pack", "recolor-set"}));
+        QCOMPARE(names, (QStringList{"pixel-art", "retexture", "audit-pack", "recolor-set"}));
         const auto retexture = result(protocol.receive(request(3, "prompts/get",
             {{"name", "retexture"}, {"arguments", QJsonObject{{"asset", "block/stone"}, {"goal", "mossier"}}}})));
         auto message = [](const QJsonObject &prompt) {
             return prompt["messages"].toArray().at(0).toObject()["content"].toObject()["text"].toString();
         };
         const auto text = message(retexture);
+        const auto art = message(result(protocol.receive(request(30, "prompts/get", {
+            {"name", "pixel-art"}, {"arguments", QJsonObject{{"asset", "nova:item/ruby"}, {"goal", "red gem"}}}}))));
+        QVERIFY(art.contains("nova:item/ruby") && art.contains("red gem") && art.contains("nova.texture.create_png"));
         QVERIFY2(text.contains("Retexture block/stone") && text.contains("Goal: mossier.") && !text.contains('{'),
                  qPrintable(text));
         const auto audit = result(protocol.receive(request(4, "prompts/get", {{"name", "audit-pack"}})));

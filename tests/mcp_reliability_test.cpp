@@ -600,6 +600,30 @@ class McpReliabilityTest : public QObject {
         QCOMPARE(window.findChild<Service *>()->status(), "Disabled");
     }
 
+    void bulkAssetLookup() {
+        Snapshot pack;
+        pack.idKey = QByteArray(32, 'k');
+        const int count = qEnvironmentVariableIsSet("NOVA_LARGE_FIXTURE") ? 50000 : 500;
+        for (int i = 0; i < count; ++i)
+            pack.index.files << QString("assets/nova/textures/block/t%1.png").arg(i);
+        QMap<QString, QString> expected;
+        for (const auto &path : pack.index.files.last(8))
+            expected.insert(assetIdentifier(pack, path), path);
+        expected.insert(QString(64, 'f'), QString{});
+        QElapsedTimer elapsed;
+        elapsed.start();
+        TargetLookup lookup;
+        for (auto it = expected.cbegin(); it != expected.cend(); ++it)
+            lookup.remaining.insert(it.key());
+        while (!lookup.advance(pack))
+            QVERIFY(lookup.next > 0 && lookup.next <= count);
+        QCOMPARE(lookup.next, count);
+        QCOMPARE(pack.resolvedTargets.size(), expected.size());
+        for (int pass = 0; pass < 2; ++pass)
+            for (auto it = expected.cbegin(); it != expected.cend(); ++it)
+                QCOMPARE(resolveAssetPath(pack, it.key()), it.value());
+        qInfo() << count << "files, 8 targets and one unknown, open and record" << elapsed.elapsed() << "ms";
+    }
     // What agents use to edit precisely: progress for bulk work, the selection that clips pixel
     // commands, choosing the active layer, registry operations, multi-step undo, opening models and
     // closing clean documents, and a bulk edit refused before it could run out of document tabs.
@@ -633,10 +657,24 @@ class McpReliabilityTest : public QObject {
         bulk["targets"] = QJsonArray{QJsonObject{{"assetId", plain}, {"expectedRevision", "current"}},
                                      QJsonObject{{"assetId", second}, {"expectedRevision", "current"}}};
         bulk["operations"] = QJsonArray{QJsonObject{{"command", "invert"}}};
+        bulk["returnPreview"] = true;
         client.write(toolCall(2000, "nova.texture.adjust_bulk", bulk, "bulk-progress"));
         QList<QJsonObject> notes;
-        const auto adjusted = payload(replyTo(2000, &notes));
+        const auto raw = replyTo(2000, &notes);
+        const auto adjusted = payload(raw);
         QVERIFY2(adjusted["committed"].toInt() == 2, qPrintable(text(adjusted)));
+        const auto content = raw["result"].toObject()["content"].toArray();
+        QVERIFY2(content.size() == 2, qPrintable(text(adjusted)));
+        QCOMPARE(content.last()["mimeType"].toString(), "image/png");
+        QVERIFY(!QImage::fromData(QByteArray::fromBase64(content.last()["data"].toString().toLatin1()), "PNG").isNull());
+        const auto sheet = adjusted["preview"].toObject();
+        QVERIFY(!sheet["truncated"].toBool(true));
+        const auto tiles = sheet["assets"].toArray();
+        QCOMPARE(tiles.size(), 2);
+        QCOMPARE(tiles.first()["assetId"].toString(), plain);
+        QCOMPARE(tiles.last()["assetId"].toString(), second);
+        for (int i = 0; i < tiles.size(); ++i)
+            QCOMPARE(tiles.at(i)["revision"], adjusted["results"].toArray().at(i)["revision"]);
         QCOMPARE(notes.size(), 2);
         for (int i = 0; i < notes.size(); ++i) {
             QCOMPARE(notes[i]["method"].toString(), "notifications/progress");

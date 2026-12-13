@@ -434,7 +434,11 @@ class MinecraftTestingTest : public QObject {
         context.interactive = false;
         FabricTestDialog dialog(context);
         ResourceTools problems;
-        problems.navigate = context.openAsset;
+        problems.navigate = [&](const QString &path, int line, const QString &message) {
+            QCOMPARE(line, 0);
+            QVERIFY(!message.isEmpty());
+            context.openAsset(path);
+        };
         connect(&dialog, &FabricTestDialog::resourceWarningsChanged, &problems, [&] {
             problems.setMinecraftWarnings(dialog.resourceWarnings());
         });

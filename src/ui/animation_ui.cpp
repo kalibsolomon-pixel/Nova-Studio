@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "window.h"
+#include "animation_export.h"
+#include "theme.h"
+#include "jsoneditor.h"
 #include "timeline.h"
 #include "opdialog.h"
 #include "minecraft_animation.h"
-#include "animation_export.h"
 #include <QtConcurrent>
 #include <QtWidgets>
+#include <algorithm>
 namespace nova {
 void Window::buildAnimation(QMenu *view) {
     // Cheap placeholder lets QMainWindow restore placement before lazy panel creation.
@@ -131,22 +134,149 @@ void Window::animationRefresh() {
     else { if (timeline) timeline->setDocument({}); animationDock->hide(); }
 }
 void Window::newAnimation() {
-    if (project.isEmpty()) { QMessageBox::information(this, "New animation", "Open or create a resource pack first."); return; }
-    QDialog dialog(this); dialog.setWindowTitle("New Animated Texture"); auto layout = new QFormLayout(&dialog);
-    auto width = new QSpinBox; width->setRange(1, 4096); width->setValue(16); width->setObjectName("newFrameWidth");
-    auto height = new QSpinBox; height->setRange(1, 4096); height->setValue(16); height->setObjectName("newFrameHeight");
-    layout->addRow("Frame width", width); layout->addRow("Frame height", height);
-    auto buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel); layout->addRow(buttons);
-    connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept); connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
-    if (dialog.exec() != QDialog::Accepted) return;
-    auto target = QFileDialog::getSaveFileName(this, "Animation asset path (saved as editable source first)", project + "/assets/minecraft/textures/block/animation.png", "PNG (*.png)");
-    if (target.isEmpty()) return;
-    if (QFileInfo::exists(target) || QFileInfo::exists(target + ".mcmeta") || nativeDocumentPath(project, target).isEmpty() ||
-        QFileInfo::exists(nativeDocumentPath(project, target))) { QMessageBox::warning(this, "New animation", "Choose an unused asset path inside the current pack."); return; }
-    QImage image(width->value(), height->value(), QImage::Format_RGBA8888); image.fill(Qt::transparent);
-    auto doc = std::make_shared<Document>(target, image); QString error;
-    if (!doc->convertToAnimation(&error) || !session.adopt(doc)) { QMessageBox::warning(this, "New animation", error.isEmpty() ? "Session limits reached" : error); return; }
-    openTexture(target);
+    if (project.isEmpty()) {
+        QMessageBox::information(this, "New animation", "Open or create a resource pack first.");
+        return;
+    }
+    const QDir root(project);
+    auto textureFolder = [root](const QString &folder) {
+        return folder.startsWith("assets/") && (folder + '/').contains("/textures/") &&
+               QFileInfo(root.filePath(folder)).isDir();
+    };
+    QString folder = nav.directory;
+    if (!textureFolder(folder) && current())
+        folder = root.relativeFilePath(QFileInfo(current()->document->path).absolutePath());
+    if (!textureFolder(folder)) {
+        folder.clear();
+        const auto namespaces = QDir(root.filePath("assets")).entryList(QDir::Dirs | QDir::NoDotAndDotDot);
+        for (const auto &ns : namespaces) {
+            const auto textures = "assets/" + ns + "/textures";
+            if (textureFolder(textures)) {
+                folder = textureFolder(textures + "/block") ? textures + "/block" : textures;
+                break;
+            }
+        }
+    }
+    const QString suggested = folder.isEmpty() ? "animation.png" : folder + "/animation.png";
+    QDialog dialog(this);
+    dialog.setObjectName("newAnimationDialog");
+    dialog.setWindowTitle("New Animated Texture");
+    auto layout = new QVBoxLayout(&dialog);
+    layout->addWidget(ui::sectionTitle("Texture in this pack"));
+    auto path = ui::pathField(suggested);
+    path->setObjectName("newAnimationPath");
+    path->setAccessibleName("Animation PNG path in this pack");
+    auto browse = new QPushButton("Browse…");
+    browse->setAutoDefault(false);
+    auto row = new QHBoxLayout;
+    row->addWidget(path, 1);
+    row->addWidget(browse);
+    layout->addLayout(row);
+    auto target = [path, root] {
+        auto file = QDir::fromNativeSeparators(path->text().trimmed());
+        if (!file.isEmpty() && QFileInfo(file).suffix().isEmpty())
+            file += ".png";
+        return QDir::cleanPath(root.absoluteFilePath(file));
+    };
+    connect(browse, &QPushButton::clicked, &dialog, [&] {
+        const auto file = QFileDialog::getSaveFileName(&dialog, "Choose an unused texture path", target(), "PNG (*.png)");
+        if (!file.isEmpty())
+            path->setText(root.relativeFilePath(file));
+    });
+    layout->addWidget(ui::sectionTitle("Frames"));
+    auto fields = new QFormLayout;
+    auto spin = [](const QString &name, const QString &label, int maximum, int value) {
+        auto field = new QSpinBox;
+        field->setObjectName(name);
+        field->setAccessibleName(label);
+        field->setRange(1, maximum);
+        field->setValue(value);
+        return field;
+    };
+    auto width = spin("newFrameWidth", "Frame width", Document::MaxDimension, 16);
+    auto height = spin("newFrameHeight", "Frame height", Document::MaxDimension, 16);
+    auto size = new QHBoxLayout;
+    width->setSuffix(" px");
+    height->setSuffix(" px");
+    size->addWidget(width, 1);
+    size->addWidget(new QLabel("×"));
+    size->addWidget(height, 1);
+    fields->addRow("Frame size", size);
+    auto frames = spin("newFrameCount", "Starting frames", AnimationLimits{}.sourceFrames, 1);
+    fields->addRow("Starting frames", frames);
+    auto ticks = spin("newFrameTicks", "Ticks per frame", INT_MAX, 1);
+    fields->addRow("Ticks per frame", ticks);
+    auto interpolate = new QCheckBox("Interpolate between frames");
+    interpolate->setObjectName("newFrameInterpolate");
+    fields->addRow(interpolate);
+    layout->addLayout(fields);
+    auto summary = new QLabel;
+    summary->setObjectName("newAnimationSummary");
+    summary->setProperty("role", "strong");
+    summary->setWordWrap(true);
+    layout->addWidget(summary);
+    layout->addWidget(ui::hint("Frames start transparent. Save to write the PNG and animation metadata to your pack."));
+    auto problem = new QLabel;
+    problem->setObjectName("newAnimationError");
+    problem->setProperty("role", "warning");
+    problem->setWordWrap(true);
+    layout->addWidget(problem);
+    auto buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    auto create = buttons->button(QDialogButtonBox::Ok);
+    create->setText("Create");
+    layout->addWidget(buttons);
+    auto warn = [=](const QString &message) {
+        problem->setText(message);
+        problem->setVisible(!message.isEmpty());
+        create->setEnabled(message.isEmpty());
+    };
+    auto update = [=] {
+        const qint64 count = frames->value();
+        const qint64 sheetHeight = height->value() * count;
+        const qint64 bytes = qint64(width->value()) * height->value() * 4 * (count + 1);
+        summary->setText(QString("%1 total · %2 × %3 px PNG").arg(animationDurationText(count * ticks->value()))
+                             .arg(width->value()).arg(sheetHeight));
+        if (bytes > AnimationLimits{}.decodedBytes)
+            warn("These frames exceed 128 MiB. Reduce the size or frame count.");
+        else if (sheetHeight > 32768)
+            warn("The PNG would be taller than 32,768 pixels. Reduce the frame height or count.");
+        else if (path->text().trimmed().isEmpty())
+            warn("Choose a name for the texture.");
+        else
+            warn({});
+    };
+    for (auto field : {width, height, frames, ticks})
+        connect(field, &QSpinBox::valueChanged, &dialog, update);
+    connect(path, &QLineEdit::textChanged, &dialog, update);
+    std::shared_ptr<Document> draft;
+    connect(buttons, &QDialogButtonBox::accepted, &dialog, [&] {
+        const auto file = target();
+        const auto native = nativeDocumentPath(project, file);
+        if (native.isEmpty() || !validAnimationDestination(file))
+            return warn("Choose a valid PNG name in an existing folder inside this pack.");
+        if (QFileInfo::exists(file) || QFileInfo::exists(file + ".mcmeta") || QFileInfo::exists(native) ||
+            !pendingAnimationPairs(file).isEmpty())
+            return warn("A texture, animation or editable document already uses this path. Choose another name.");
+        for (const auto &doc : session.all())
+            if (pathIdentity(doc->path) == pathIdentity(file))
+                return warn("This texture is already open. Choose a different name.");
+        QImage image(width->value(), height->value(), QImage::Format_RGBA8888);
+        image.fill(Qt::transparent);
+        QString error;
+        draft = DocumentSession::newRaster(file, image, "Background", frames->value(), ticks->value(),
+                                            interpolate->isChecked(), &error);
+        if (!draft)
+            return warn(error);
+        if (!session.adopt(draft))
+            return warn("The session has reached its document or pixel limit. Close a texture and try again.");
+        dialog.accept();
+    });
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    update();
+    dialog.resize(460, dialog.sizeHint().height());
+    path->setSelection(suggested.lastIndexOf('/') + 1, QFileInfo(suggested).completeBaseName().size());
+    if (dialog.exec() == QDialog::Accepted && draft)
+        showTextureDocument(draft);
 }
 void Window::saveAnimationNative() {
     auto canvas = current(); if (!canvas || !canvas->document->animated()) return;
@@ -170,40 +300,148 @@ void Window::saveAnimationNative() {
     session.notify(doc);
 }
 void Window::animationProperties() {
-    auto canvas = current(); if (!canvas || !canvas->document->animated()) return;
-    auto doc = canvas->document; if (timeline) timeline->playback.stop();
-    QDialog dialog(this); dialog.setObjectName("animationPropertiesDialog"); dialog.setWindowTitle("Animation Properties"); dialog.resize(610, 530);
-    auto layout = new QVBoxLayout(&dialog); auto form = new QFormLayout;
-    auto ticks = new QSpinBox; ticks->setRange(1, INT_MAX); ticks->setValue(doc->animationState().defaultTicks);
-    auto interpolate = new QCheckBox("Blend RGBA between frames at game ticks"); interpolate->setChecked(doc->animationState().interpolate);
-    auto target = new QComboBox; target->addItems({"1.21.11", "26.1", "26.3"}); target->setCurrentText(doc->animationState().target);
-    form->addRow("Default ticks (50 ms each)", ticks); form->addRow("Interpolation", interpolate); form->addRow("Java format profile", target); layout->addLayout(form);
-    auto warning = new QLabel("Animation availability depends on the game's atlas and asset type. Unknown metadata sections are preserved."); warning->setWordWrap(true); layout->addWidget(warning);
-    layout->addWidget(new QLabel("Advanced metadata (JSON; use timeline for ordinary timing edits)"));
-    QString error; auto plan = planAnimationExport(*doc, 1, {}, &error);
-    auto raw = new QPlainTextEdit(QString::fromUtf8(plan.mcmeta)); raw->setObjectName("animationRawMetadata"); layout->addWidget(raw, 1);
-    auto buttons = new QDialogButtonBox(QDialogButtonBox::Apply | QDialogButtonBox::Close); layout->addWidget(buttons);
-    connect(buttons->button(QDialogButtonBox::Close), &QPushButton::clicked, &dialog, &QDialog::reject);
-    connect(buttons->button(QDialogButtonBox::Apply), &QPushButton::clicked, &dialog, [=, &dialog, this] {
-        if (raw->toPlainText().size() > 512 * 1024) { QMessageBox::warning(&dialog, "Metadata", "Metadata exceeds 512 KiB"); return; }
-        QJsonParseError parse; auto json = QJsonDocument::fromJson(raw->toPlainText().toUtf8(), &parse); AnimationState parsed;
+    auto canvas = current();
+    if (!canvas || !canvas->document->animated())
+        return;
+    if (timeline)
+        timeline->playback.stop();
+    const auto doc = canvas->document;
+    doc->finish();
+    const auto serial = doc->changeSerial();
+    auto draft = doc->animationState();
+    const auto initial = minecraftAnimationMetadata(draft, doc->image.size());
+    const auto profile = draft.target;
+    // The metadata editor uses the same frame order as the default one-column
+    // export. No compositing, PNG encoding or new frame IDs are needed.
+    const QSize sheet(doc->image.width(), doc->image.height() * int(draft.frames.size()));
+    QDialog dialog(this);
+    dialog.setObjectName("animationPropertiesDialog");
+    dialog.setWindowTitle("Animation Properties");
+    dialog.resize(610, 530);
+    auto layout = new QVBoxLayout(&dialog);
+    auto form = new QFormLayout;
+    auto ticks = new QSpinBox;
+    ticks->setObjectName("animationDefaultTicks");
+    ticks->setAccessibleName("Default duration in ticks");
+    ticks->setRange(1, INT_MAX);
+    ticks->setKeyboardTracking(false);
+    auto interpolate = new QCheckBox("Blend between frames at game ticks");
+    interpolate->setObjectName("animationInterpolate");
+    auto target = new QComboBox;
+    target->setObjectName("animationProfile");
+    target->setAccessibleName("Java format profile");
+    target->addItems({"1.21.11", "26.1", "26.3"});
+    target->setCurrentText(profile);
+    form->addRow("Default ticks (50 ms each)", ticks);
+    form->addRow("Interpolation", interpolate);
+    form->addRow("Java format profile", target);
+    layout->addLayout(form);
+    auto header = new QHBoxLayout;
+    header->addWidget(ui::sectionTitle("Animation metadata"));
+    header->addStretch();
+    auto reset = new QPushButton("Revert changes");
+    reset->setAutoDefault(false);
+    reset->setObjectName("revertAnimationMetadata");
+    header->addWidget(reset);
+    layout->addLayout(header);
+    auto raw = new ui::JsonEditor;
+    raw->setObjectName("animationRawMetadata");
+    raw->setAccessibleName("Animation metadata JSON");
+    raw->setTabChangesFocus(true);
+    layout->addWidget(raw, 1);
+    auto summary = new QLabel;
+    summary->setObjectName("animationTimingSummary");
+    summary->setWordWrap(true);
+    layout->addWidget(summary);
+    auto problem = new QLabel;
+    problem->setObjectName("animationMetadataError");
+    problem->setTextFormat(Qt::PlainText);
+    problem->setProperty("role", "warning");
+    problem->setWordWrap(true);
+    layout->addWidget(problem);
+    auto buttons = new QDialogButtonBox(QDialogButtonBox::Apply | QDialogButtonBox::Cancel);
+    auto apply = buttons->button(QDialogButtonBox::Apply);
+    ui::setPrimary(apply);
+    layout->addWidget(buttons);
+    auto report = [&](const QString &error) {
+        problem->setText(error);
+        problem->setVisible(!error.isEmpty());
+        summary->setVisible(error.isEmpty());
+        apply->setEnabled(error.isEmpty());
+        ticks->setEnabled(error.isEmpty());
+        interpolate->setEnabled(error.isEmpty());
+    };
+    auto read = [&] {
+        const auto bytes = raw->sourceText().toUtf8();
+        raw->markLine(0);
+        if (bytes.size() > 512 * 1024) {
+            report("Metadata exceeds 512 KiB.");
+            return;
+        }
+        QJsonParseError parse;
+        const auto json = QJsonDocument::fromJson(bytes, &parse);
+        if (parse.error != QJsonParseError::NoError) {
+            const int line = bytes.left(parse.offset).count('\n') + 1;
+            raw->markLine(line);
+            report(QString("Line %1 · %2").arg(line).arg(parse.errorString()));
+            return;
+        }
         QString error;
-        if (parse.error != QJsonParseError::NoError || !json.isObject() || !parseAnimation(plan.sheet, json.object(), target->currentText(), &parsed, &error, doc->frameLimits())) {
-            QMessageBox::warning(&dialog, "Metadata", error.isEmpty() ? parse.errorString() : error); return;
+        if (!applyAnimationMetadata(draft, sheet, json.object(), &error, doc->frameLimits())) {
+            report(error);
+            return;
         }
-        auto state = doc->animationState();
-        if (parsed.frames.size() != state.frames.size() || parsed.frames[0].layers[0].pixels.size() != doc->image.size()) {
-            QMessageBox::warning(&dialog, "Metadata", "Use image operations to resize frames; metadata dimensions must match the editable frames."); return;
-        }
-        QHash<QUuid, int> indices; for (int i = 0; i < int(parsed.frames.size()); ++i) indices[parsed.frames[size_t(i)].id] = i;
-        state.entries.clear(); for (const auto &entry : parsed.entries) state.entries.push_back({state.frames[size_t(indices[entry.frame])].id, entry.ticks});
-        state.metadata = json.object(); state.target = target->currentText();
-        // Friendly controls win when changed; raw JSON controls otherwise retain its edits.
-        state.defaultTicks = ticks->value() == doc->animationState().defaultTicks ? parsed.defaultTicks : ticks->value();
-        state.interpolate = interpolate->isChecked() == doc->animationState().interpolate ? parsed.interpolate : interpolate->isChecked();
-        if (!session.animationEdit(doc, state, "Animation Properties", &error)) QMessageBox::warning(&dialog, "Metadata", error);
-        else dialog.accept();
+        const QSignalBlocker blockTicks(ticks), blockInterpolation(interpolate);
+        ticks->setValue(draft.defaultTicks);
+        interpolate->setChecked(draft.interpolate);
+        qint64 total = 0;
+        for (const auto &entry : draft.entries)
+            total += entry.ticks ? entry.ticks : draft.defaultTicks;
+        summary->setText(QString("%1 source frames · %2 playback entries · Default %3 · Total %4")
+                             .arg(draft.frames.size()).arg(draft.entries.size())
+                             .arg(animationDurationText(draft.defaultTicks), animationDurationText(total)));
+        report({});
+    };
+    auto write = [&](const QJsonObject &json) {
+        // Replace the text in a single undoable operation, leaving the dialog
+        // independent of the document's own undo stack until Apply.
+        const int scroll = raw->verticalScrollBar()->value();
+        QTextCursor cursor(raw->document());
+        cursor.select(QTextCursor::Document);
+        cursor.insertText(QString::fromUtf8(QJsonDocument(json).toJson()));
+        raw->verticalScrollBar()->setValue(scroll);
+    };
+    auto updateTiming = [&] {
+        auto json = draft.metadata;
+        auto animation = json["animation"].toObject();
+        animation["frametime"] = ticks->value();
+        animation["interpolate"] = interpolate->isChecked();
+        json["animation"] = animation;
+        write(json);
+    };
+    connect(raw, &QPlainTextEdit::textChanged, &dialog, read);
+    connect(ticks, &QSpinBox::valueChanged, &dialog, updateTiming);
+    connect(interpolate, &QCheckBox::toggled, &dialog, updateTiming);
+    connect(reset, &QPushButton::clicked, &dialog, [&] {
+        target->setCurrentText(profile);
+        write(initial);
     });
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    connect(apply, &QPushButton::clicked, &dialog, [&] {
+        if (serial != doc->changeSerial()) {
+            report("This animation changed. Reopen Animation Properties to edit the current version.");
+            return;
+        }
+        draft.target = target->currentText();
+        QString error;
+        if ((draft.metadata != initial || draft.target != profile) &&
+            !session.animationEdit(doc, draft, "Animation Properties", &error)) {
+            report(error.isEmpty() ? "Could not apply animation properties." : error);
+            return;
+        }
+        dialog.accept();
+    });
+    raw->setPlainText(QString::fromUtf8(QJsonDocument(initial).toJson()));
     dialog.exec();
 }
 void Window::processAnimationFrames(const QString &operation) {
@@ -264,132 +502,5 @@ void Window::processAnimationFrames(const QString &operation) {
         dialog.accept();
     });
     dialog.exec(); if (canceled) canceled->store(true);
-}
-void Window::exportAnimation(bool as) {
-    auto canvas = current(); if (!canvas || !canvas->document->animated()) return;
-    if (canvas->hasFloating() && !canvas->commitFloating()) return;
-    auto doc = canvas->document; doc->finish(); timeline->playback.stop();
-    QString destination = doc->path;
-    if (as) {
-        destination = QFileDialog::getSaveFileName(this, "Export animation PNG + .png.mcmeta", doc->path, "PNG spritesheets (*.png)");
-        if (destination.isEmpty()) return;
-    }
-    if (!pendingAnimationPairs(destination).isEmpty()) { recoverAnimationExport(destination); return; }
-    const bool original = pathIdentity(destination) == pathIdentity(doc->path);
-    const auto expectedPng = original ? doc->revision() : Revision::read(destination);
-    const auto expectedMeta = original ? doc->mcmetaRevision() : Revision::read(destination + ".mcmeta");
-    QDialog dialog(this); dialog.setObjectName("animationExportDialog"); dialog.setWindowTitle("Export Minecraft Animation"); dialog.resize(620, 570);
-    auto layout = new QVBoxLayout(&dialog); auto form = new QFormLayout;
-    auto columns = new QSpinBox; columns->setObjectName("exportColumns"); columns->setRange(1, int(doc->animationState().frames.size()));
-    auto target = new QComboBox; target->addItems({"1.21.11", "26.1", "26.3"}); target->setCurrentText(doc->animationState().target);
-    auto summary = new QLabel; summary->setTextInteractionFlags(Qt::TextSelectableByMouse); summary->setWordWrap(true);
-    form->addRow("Columns", columns); form->addRow("Java format profile", target); layout->addLayout(form); layout->addWidget(summary);
-    auto preview = new QLabel; preview->setAlignment(Qt::AlignCenter); preview->setMinimumHeight(120); layout->addWidget(preview, 1);
-    auto diagnostics = new QLabel; diagnostics->setObjectName("exportDiagnostics"); diagnostics->setWordWrap(true); layout->addWidget(diagnostics);
-    auto note = new QLabel("Each file is replaced atomically. The pair uses retained backups and a recovery journal. Keep the editable source saved separately."); note->setWordWrap(true); layout->addWidget(note);
-    auto buttons = new QDialogButtonBox(QDialogButtonBox::Cancel); auto exportButton = buttons->addButton("Export pair", QDialogButtonBox::AcceptRole);
-    exportButton->setObjectName("commitAnimationExport"); layout->addWidget(buttons);
-    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
-    AnimationExport planned; quint64 plannedSerial = 0;
-    auto dryRun = [&] {
-        exportButton->setEnabled(false); planned = {}; QString error;
-        if (!expectedPng.sameContent(Revision::read(destination)) || !expectedMeta.sameContent(Revision::read(destination + ".mcmeta"))) {
-            diagnostics->setText("CONFLICT: PNG or .mcmeta changed externally. Export to a separate path or review the disk files. No files were changed."); return;
-        }
-        auto snapshot = doc->recoverySnapshot(); plannedSerial = doc->changeSerial();
-        QProgressDialog progress("Validating spritesheet and metadata…", QString(), 0, 0, &dialog); progress.setWindowModality(Qt::WindowModal); progress.setMinimumDuration(200);
-        QFutureWatcher<std::pair<AnimationExport, QString>> watcher; QEventLoop wait;
-        connect(&watcher, &QFutureWatcherBase::finished, &wait, &QEventLoop::quit);
-        const int count = columns->value(); const auto version = target->currentText();
-        watcher.setFuture(QtConcurrent::run(&ioPool, [snapshot, count, version] {
-            QString error; auto plan = planAnimationExport(*snapshot, count, version, &error); return std::make_pair(plan, error);
-        }));
-        if (!watcher.isFinished()) wait.exec();
-        progress.close();
-        planned = watcher.result().first; error = watcher.result().second;
-        if (!planned.ok() || plannedSerial != doc->changeSerial()) { diagnostics->setText(error.isEmpty() ? "Document changed; validate again" : error); return; }
-        // Export As retains unrelated metadata already present at the new destination.
-        if (!original && expectedMeta.exists) {
-            QFile file(destination + ".mcmeta");
-            if (!file.open(QIODevice::ReadOnly) || file.size() > 512 * 1024) { diagnostics->setText("Destination metadata is unreadable or oversized"); return; }
-            QJsonParseError parse; auto json = QJsonDocument::fromJson(file.readAll(), &parse);
-            if (parse.error != QJsonParseError::NoError || !json.isObject()) { diagnostics->setText("Destination metadata is malformed; preserve and repair it first"); return; }
-            auto merged = planned.metadata;
-            const auto existing = json.object();
-            for (auto it = existing.begin(); it != existing.end(); ++it) if (it.key() != "animation") merged[it.key()] = it.value();
-            planned.metadata = merged; planned.mcmeta = QJsonDocument(merged).toJson(QJsonDocument::Indented);
-            planned.diagnostics.append("Unrelated sections at the destination are retained.");
-        }
-        const auto state = doc->animationState();
-        summary->setText(QString("Frames: %1 × %2 px · %3 source frames · %4 playback entries\nSpritesheet: %5 × %6 px\nDefault: %7 ticks (%8 ms)\nPNG: %9\nMetadata: %9.mcmeta%10")
-            .arg(doc->image.width()).arg(doc->image.height()).arg(state.frames.size()).arg(state.entries.size())
-            .arg(planned.sheet.width()).arg(planned.sheet.height()).arg(state.defaultTicks).arg(qint64(state.defaultTicks) * 50).arg(destination)
-            .arg(expectedPng.exists || expectedMeta.exists ? "\nExisting files will be replaced using the revisions validated here." : ""));
-        preview->setPixmap(QPixmap::fromImage(planned.sheet.scaled(480, 180, Qt::KeepAspectRatio, Qt::FastTransformation)));
-        diagnostics->setText("Dry run passed. " + planned.diagnostics.join('\n')); exportButton->setEnabled(true);
-    };
-    connect(columns, &QSpinBox::valueChanged, &dialog, dryRun); connect(target, &QComboBox::currentIndexChanged, &dialog, dryRun);
-    connect(exportButton, &QPushButton::clicked, &dialog, [&] {
-        if (!planned.ok() || plannedSerial != doc->changeSerial()) { diagnostics->setText("Document changed; validate again"); return; }
-        if (original && !prepareAssetFolder(doc)) return; // a vanilla texture's first export creates its folder
-        QProgressDialog progress("Writing guarded PNG + metadata pair…", QString(), 0, 0, &dialog); progress.setWindowModality(Qt::WindowModal); progress.setMinimumDuration(200);
-        struct Result { QString error, journal; bool ok = false; Revision png, meta; };
-        QFutureWatcher<Result> watcher; QEventLoop wait; connect(&watcher, &QFutureWatcherBase::finished, &wait, &QEventLoop::quit);
-        auto png = planned.png, mcmeta = planned.mcmeta;
-        watcher.setFuture(QtConcurrent::run(&ioPool, [destination, png, mcmeta, expectedPng, expectedMeta] {
-            Result result; result.journal = stageAnimationPair(destination, png, mcmeta, expectedPng, expectedMeta, &result.error);
-            if (!result.journal.isEmpty()) result.ok = finishAnimationPair(result.journal, PairAction::Retry, &result.error);
-            if (result.ok) { result.png = Revision::read(destination); result.meta = Revision::read(destination + ".mcmeta"); }
-            return result;
-        }));
-        if (!watcher.isFinished()) wait.exec();
-        progress.close(); const auto result = watcher.result();
-        if (!result.ok) {
-            diagnostics->setText(result.error + (result.journal.isEmpty() ? "" : "\nRecovery journal: " + result.journal));
-            QMessageBox::warning(&dialog, "Animation export conflict or failure", diagnostics->text()); exportButton->setEnabled(false); return;
-        }
-        if (original) { doc->acceptAnimationExport(result.png, result.meta, plannedSerial == doc->changeSerial()); session.notify(doc); baselineSaved(doc); }
-        statusBar()->showMessage("Minecraft animation pair exported · Recoverable backups retained · Save editable source to retain the export baseline", 7000);
-        dialog.accept();
-    });
-    dryRun(); dialog.exec();
-}
-void Window::recoverAnimationExport(const QString &requested) {
-    auto canvas = current();
-    const auto path = requested.isEmpty() ? (canvas ? canvas->document->path : QString{}) : requested;
-    if (path.isEmpty()) return;
-    auto doc = canvas && pathIdentity(canvas->document->path) == pathIdentity(path) ? canvas->document : nullptr;
-    const auto pending = pendingAnimationPairs(path);
-    if (pending.isEmpty()) { QMessageBox::information(this, "Export recovery", "No pending export transaction exists for this asset."); return; }
-    if (timeline) timeline->playback.stop();
-    QDialog dialog(this); dialog.setObjectName("animationExportRecovery"); dialog.setWindowTitle("Recover Interrupted Animation Export"); dialog.resize(620, 380);
-    auto layout = new QVBoxLayout(&dialog); auto list = new QListWidget; list->addItems(pending); list->setCurrentRow(0); layout->addWidget(list);
-    auto description = new QLabel("The two files may be at different revisions. Retry finishes the saved pair; rollback restores the recorded originals. Both actions reject external changes and damaged backups."); description->setWordWrap(true); layout->addWidget(description);
-    auto status = new QLabel; status->setWordWrap(true); layout->addWidget(status);
-    auto buttons = new QDialogButtonBox(QDialogButtonBox::Close); auto retry = buttons->addButton("Retry saved pair", QDialogButtonBox::ActionRole);
-    auto rollback = buttons->addButton("Roll back pair", QDialogButtonBox::ActionRole); layout->addWidget(buttons);
-    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
-    auto finish = [&](PairAction action) {
-        if (!list->currentItem()) return;
-        const auto journal = list->currentItem()->text(); QFutureWatcher<QString> watcher; QEventLoop wait;
-        connect(&watcher, &QFutureWatcherBase::finished, &wait, &QEventLoop::quit); retry->setEnabled(false); rollback->setEnabled(false);
-        watcher.setFuture(QtConcurrent::run(&ioPool, [journal, action] { QString error; finishAnimationPair(journal, action, &error); return error; }));
-        if (!watcher.isFinished()) wait.exec();
-        retry->setEnabled(true); rollback->setEnabled(true);
-        if (!watcher.result().isEmpty()) { status->setText(watcher.result()); return; }
-        bool matches = false;
-        if (action == PairAction::Retry && doc && doc->animated()) {
-            auto planned = planAnimationExport(*doc); QFile png(doc->path), meta(doc->path + ".mcmeta");
-            if (png.open(QIODevice::ReadOnly) && meta.open(QIODevice::ReadOnly)) matches = png.read(128LL * 1024 * 1024 + 1) == planned.png && meta.read(512 * 1024 + 1) == planned.mcmeta;
-        }
-        if (doc && doc->animated()) {
-            doc->acceptAnimationExport(Revision::read(doc->path), Revision::read(doc->path + ".mcmeta"), matches); session.notify(doc);
-        }
-        status->setText(action == PairAction::Retry ? "Saved pair recovered. Save the editable document to retain its new revision baseline." : "Original pair restored; animation remains editable.");
-        list->currentItem()->setText(journal + " · finished"); list->currentItem()->setFlags(Qt::NoItemFlags);
-    };
-    connect(retry, &QPushButton::clicked, &dialog, [&] { finish(PairAction::Retry); });
-    connect(rollback, &QPushButton::clicked, &dialog, [&] { finish(PairAction::Rollback); });
-    dialog.exec();
 }
 } // namespace nova

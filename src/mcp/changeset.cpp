@@ -285,18 +285,18 @@ void ChangesetQueue::afterEdit(const QString &path, const QString &tool, const Q
     if (!set.running)
         begin("MCP", {});
     int index = find(path);
+    const auto state = store->capture(path);
     if (index < 0) {
         auto entry = staged.take(path);
         if (entry.path.isEmpty() && !created)
             return; // beforeEdit never saw it: nothing to compare with
         entry.path = path; // a created asset without beforeEdit: before is "absent"
-        if (store->capture(path).same(entry.current))
+        if (state.same(entry.current))
             return; // the call changed nothing
         set.entries.append(std::move(entry));
         index = int(set.entries.size() - 1);
     }
     auto &entry = set.entries[index];
-    const auto state = store->capture(path);
     if (state.same(entry.current))
         return;
     entry.after = entry.current = state;
@@ -310,6 +310,26 @@ void ChangesetQueue::afterEdit(const QString &path, const QString &tool, const Q
     entry.status = ChangeEntry::Status::Pending; // new edits need a new decision
     entry.error.clear();
     emit changed();
+}
+
+void ChangesetQueue::discardedDraft(const QString &path, const QUuid &instance) {
+    const auto index = find(path);
+    if (index < 0)
+        return;
+    const auto &entry = set.entries.at(index);
+    if (entry.newDocument() && !entry.proposal() && !entry.after.exists && entry.after.draft == instance) {
+        set.entries.removeAt(index);
+        emit changed();
+    }
+}
+
+void ChangesetQueue::savedDraft(const QUuid &instance) {
+    for (auto &entry : set.entries)
+        if (entry.newDocument() && !entry.after.exists && entry.after.draft == instance && !entry.savedSinceCreation) {
+            entry.savedSinceCreation = true;
+            emit changed();
+            return;
+        }
 }
 
 bool ChangesetQueue::addPermission(const QJsonValue &requestId, const QJsonObject &params, const QString &projectRoot) {
@@ -452,10 +472,11 @@ bool ChangesetQueue::reject(int index, QString *error) {
     return true;
 }
 
-int ChangesetQueue::acceptAll(QStringList *errors) {
+int ChangesetQueue::acceptAll(QStringList *errors, bool pendingOnly) {
     int done = 0;
     for (int i = 0; i < set.entries.size(); ++i) {
-        if (set.entries[i].status == ChangeEntry::Status::Accepted)
+        if (set.entries[i].status == ChangeEntry::Status::Accepted ||
+            (pendingOnly && set.entries[i].status != ChangeEntry::Status::Pending))
             continue;
         QString error;
         if (accept(i, &error))
@@ -466,10 +487,11 @@ int ChangesetQueue::acceptAll(QStringList *errors) {
     return done;
 }
 
-int ChangesetQueue::rejectAll(QStringList *errors) {
+int ChangesetQueue::rejectAll(QStringList *errors, bool pendingOnly) {
     int done = 0;
     for (int i = 0; i < set.entries.size(); ++i) {
-        if (set.entries[i].status == ChangeEntry::Status::Rejected)
+        if (set.entries[i].status == ChangeEntry::Status::Rejected ||
+            (pendingOnly && set.entries[i].status != ChangeEntry::Status::Pending))
             continue;
         QString error;
         if (reject(i, &error))
@@ -490,7 +512,9 @@ bool ChangesetQueue::apply(QString *error) {
     group.id = set.id;
     group.title = (set.agent.isEmpty() ? set.source : set.agent) + " changeset " + set.id;
     for (const auto &entry : set.entries)
-        if (entry.status == ChangeEntry::Status::Accepted && entry.edits)
+        // New tabs cannot be restored to an absent document through their history.
+        // They stay under the editor's explicit close/save prompt.
+        if (entry.status == ChangeEntry::Status::Accepted && entry.edits && !entry.newDocument())
             group.entries.append(entry);
     if (!group.entries.isEmpty()) {
         groups.erase(groups.begin() + undoGroups(), groups.end()); // a new group ends the redo branch

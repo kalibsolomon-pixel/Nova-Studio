@@ -448,6 +448,24 @@ class EditingTests : public QObject {
         d->undo();
         QCOMPARE(int(d->layers().size()), 1);
     }
+    void jumpDuringStrokeClampsToNewHistoryBranch() {
+        auto d = doc(16, 16);
+        for (int x = 0; x < 4; ++x) {
+            d->draw({x, 2}, {x, 2}, qRgb(240, 30, 80));
+            d->finish();
+        }
+        QCOMPARE(d->historyOperations(), 4);
+        d->jumpHistory(1);
+        d->draw({0, 3}, {0, 3}, qRgb(30, 100, 150));
+        QVERIFY(d->strokeOpen());
+        d->jumpHistory(4);
+        QCOMPARE(d->historyCursor(), 2);
+        QCOMPARE(d->historyOperations(), 2);
+        QVERIFY(!d->canRedo());
+        QVERIFY(!d->strokeOpen());
+        d->setHistoryLimits(1024 * 1024, 1);
+        QVERIFY(!d->savedHistoryCursor());
+    }
     void historyRemainsBounded() {
         auto d = doc(64, 64);
         d->setHistoryLimits(256 * 1024, 2048);

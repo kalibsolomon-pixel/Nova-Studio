@@ -9,6 +9,28 @@ namespace {
 constexpr int SeverityRole = Qt::UserRole + 1;
 constexpr int MinecraftAssetRole = Qt::UserRole + 2;
 constexpr int SourceColumn = 5;
+constexpr int AllIssues = -1, SafeFixes = -2, MinecraftIssues = -3;
+QString reportSummary(const mc::ValidationReport &report) {
+    QStringList parts;
+    parts << (report.files == 1 ? QString("1 file checked") : QString("%1 files checked").arg(report.files));
+    QMap<mc::Severity, int> counts;
+    for (const auto &finding : report.diagnostics)
+        ++counts[finding.severity];
+    const auto add = [&](mc::Severity severity, const QString &singular, const QString &plural) {
+        const int n = counts.value(severity);
+        if (n)
+            parts << QString::number(n) + ' ' + (n == 1 ? singular : plural);
+    };
+    add(mc::Severity::Error, "error", "errors");
+    add(mc::Severity::Warning, "warning", "warnings");
+    add(mc::Severity::Information, "note", "notes");
+    add(mc::Severity::Unsupported, "unsupported", "unsupported");
+    if (report.canceled)
+        parts << "Canceled";
+    if (report.truncated)
+        parts << "Partial results";
+    return parts.join(" · ");
+}
 // Severity reads by colour, a matching dot and its word, never colour alone. Tones come
 // from the active theme, so a theme switch re-tones existing rows.
 void toneSeverity(QTreeWidgetItem *item) {
@@ -47,6 +69,7 @@ ResourceTools::ResourceTools(QWidget *p) : QWidget(p) {
     v->addLayout(row);
     scope = new QComboBox;
     scope->setObjectName("validationScope");
+    scope->setAccessibleName("Validation scope");
     scope->addItems({"Current asset", "Current folder", "Namespace", "Entire pack"});
     scope->setCurrentIndex(3);
     row->addWidget(scope);
@@ -55,10 +78,34 @@ ResourceTools::ResourceTools(QWidget *p) : QWidget(p) {
     ui::setPrimary(run);
     row->addWidget(run);
     cancelButton = new QPushButton("Cancel");
-    cancelButton->setEnabled(false);
+    cancelButton->hide();
     row->addWidget(cancelButton);
-    row->addStretch();
-    status = new QLabel("Validate supported Minecraft resource fields and dependencies.");
+    row->addSpacing(ui::SpaceL);
+    filter = new QLineEdit;
+    filter->setObjectName("problemFilter");
+    filter->setAccessibleName("Filter problems");
+    filter->setPlaceholderText("Filter by file, message or source");
+    filter->addAction(ui::lineIcon("search"), QLineEdit::LeadingPosition)->setProperty("novaIcon", "search");
+    filter->setClearButtonEnabled(true);
+    row->addWidget(filter, 1);
+    issueType = new QComboBox;
+    issueType->setObjectName("problemType");
+    issueType->setAccessibleName("Show problems");
+    issueType->addItem("All issues", AllIssues);
+    issueType->addItem("Errors", int(mc::Severity::Error));
+    issueType->addItem("Warnings", int(mc::Severity::Warning));
+    issueType->addItem("Information", int(mc::Severity::Information));
+    issueType->addItem("Unsupported", int(mc::Severity::Unsupported));
+    issueType->addItem("Safe fixes", SafeFixes);
+    issueType->addItem("Minecraft", MinecraftIssues);
+    row->addWidget(issueType);
+    matchCount = ui::hint({});
+    matchCount->setObjectName("problemCount");
+    matchCount->hide();
+    row->addWidget(matchCount);
+    status = new QLabel("Validate resources to check for missing files and invalid references.");
+    status->setObjectName("validationStatus");
+    status->setTextFormat(Qt::PlainText);
     status->setProperty("role", "hint");
     status->setWordWrap(true);
     v->addWidget(status);
@@ -72,22 +119,44 @@ ResourceTools::ResourceTools(QWidget *p) : QWidget(p) {
     problems->setHeaderLabels(
         {"Severity", "File", "Field / line", "Explanation", "Suggested action", "Source"});
     problems->setRootIsDecorated(false);
+    problems->setTextElideMode(Qt::ElideMiddle);
     ui::afterEvents(problems, {QEvent::PaletteChange}, [this] {
         for (int i = 0; i < problems->topLevelItemCount(); ++i)
             toneSeverity(problems->topLevelItem(i));
     });
     problems->setUniformRowHeights(true);
     problems->setAlternatingRowColors(false);
-    for (int column = 2; column < 5; ++column)
-        problems->hideColumn(column);
+    problems->hideColumn(2);
+    problems->hideColumn(4);
+    problems->setAccessibleName("Problems");
     problems->header()->setStretchLastSection(false);
     problems->setColumnWidth(0, problems->fontMetrics().horizontalAdvance("Unsupported") + 48);
-    problems->header()->setSectionResizeMode(1, QHeaderView::Stretch);
+    problems->setColumnWidth(1, problems->fontMetrics().horizontalAdvance("assets/minecraft/textures/block/stone_bricks.png") + ui::SpaceXL);
+    problems->header()->setSectionResizeMode(3, QHeaderView::Stretch);
     problems->header()->setSectionResizeMode(SourceColumn, QHeaderView::ResizeToContents);
     // Enough height for a few findings before the dock gives the canvas its room.
     problems->setMinimumHeight(problems->header()->sizeHint().height() + 4 * ui::RowHeight + 2);
+    empty = ui::emptyState("Press F8 to validate resources.");
+    empty->setObjectName("problemsEmpty");
+    empty->setAttribute(Qt::WA_TransparentForMouseEvents);
+    auto emptyLayout = new QVBoxLayout(problems->viewport());
+    emptyLayout->setAlignment(Qt::AlignVCenter);
+    emptyLayout->addWidget(empty);
+    clearFilters = new QPushButton("Clear filters");
+    clearFilters->setObjectName("clearProblemFilters");
+    clearFilters->setProperty("role", "link");
+    clearFilters->hide();
+    emptyLayout->addWidget(clearFilters, 0, Qt::AlignHCenter);
+    connect(clearFilters, &QPushButton::clicked, this, [this] {
+        const QSignalBlocker textBlock(filter), typeBlock(issueType);
+        filter->clear();
+        issueType->setCurrentIndex(0);
+        filterIssues();
+        filter->setFocus();
+    });
     v->addWidget(problems, 1);
     detail = new QLabel;
+    detail->setObjectName("problemDetail");
     detail->hide(); // appears with the first selected finding
     detail->setWordWrap(true);
     detail->setTextFormat(Qt::PlainText);
@@ -100,14 +169,17 @@ ResourceTools::ResourceTools(QWidget *p) : QWidget(p) {
     open->setObjectName("openProblemAsset");
     open->setEnabled(false);
     actions->addWidget(open);
-    actions->addStretch();
+    repair = new QPushButton("Preview repair…");
+    repair->setObjectName("previewRepair");
+    actions->addWidget(repair);
+    repair->setEnabled(false);
     fixOne = new QPushButton("Fix");
     fixOne->setObjectName("fixProblem");
     fixOne->setToolTip("Apply this finding's autofix. The original is journaled and can be undone.");
     actions->addWidget(fixOne);
     fixAll = new QPushButton("Fix All Safe");
     fixAll->setObjectName("fixAllSafe");
-    fixAll->setToolTip("Apply every autofix marked safe. Fixes that need review are left for you.");
+    fixAll->setToolTip("Apply safe fixes in the filtered list. Hidden issues are left alone.");
     actions->addWidget(fixAll);
     undoFix = new QPushButton("Undo last fix");
     undoFix->setObjectName("undoLastFix");
@@ -115,32 +187,45 @@ ResourceTools::ResourceTools(QWidget *p) : QWidget(p) {
     fixOne->setEnabled(false);
     fixAll->setEnabled(false);
     undoFix->setEnabled(false);
-    repair = new QPushButton("Preview repair…");
-    repair->setObjectName("previewRepair");
-    actions->addWidget(repair);
-    repair->setEnabled(false);
-    exportText = new QPushButton("Export text…");
-    actions->addWidget(exportText);
-    exportJson = new QPushButton("Export JSON…");
-    actions->addWidget(exportJson);
-    exportText->setEnabled(false);
-    exportJson->setEnabled(false);
+    actions->addStretch();
+    exportButton = new QPushButton("Export report");
+    exportButton->setObjectName("exportValidationReport");
+    exportButton->setEnabled(false);
+    exportButton->setToolTip("Export the entire validation report, including filtered issues.");
+    auto formats = new QMenu(exportButton);
+    formats->addAction("Export text…", this, [this] { exportReport(false); });
+    formats->addAction("Export JSON…", this, [this] { exportReport(true); });
+    exportButton->setMenu(formats);
+    actions->addWidget(exportButton);
+    connect(filter, &QLineEdit::textChanged, this, [this] { filterIssues(); });
+    connect(issueType, &QComboBox::currentIndexChanged, this, [this] { filterIssues(); });
+    connect(filter, &QLineEdit::returnPressed, this, [this] {
+        for (int row = 0; row < problems->topLevelItemCount(); ++row) {
+            auto item = problems->topLevelItem(row);
+            if (!item->isHidden()) {
+                problems->setCurrentItem(item);
+                problems->setFocus();
+                break;
+            }
+        }
+    });
     QObject::connect(run, &QPushButton::clicked, this, &ResourceTools::validate);
     QObject::connect(cancelButton, &QPushButton::clicked, this, [this] {
         if (cancel)
             cancel->store(true);
     });
-    QObject::connect(problems, &QTreeWidget::itemSelectionChanged, this, &ResourceTools::select);
+    connect(problems, &QTreeWidget::currentItemChanged, this, &ResourceTools::select);
     QObject::connect(open, &QPushButton::clicked, this, [this] {
         auto i = problems->currentItem();
-        if (!i || !navigate)
+        if (!i || i->isHidden() || !navigate)
             return;
         if (i->data(0, MinecraftAssetRole).isValid()) {
             const auto assets = i->data(0, MinecraftAssetRole).toStringList();
             if (!assets.isEmpty())
-                navigate(assets.first());
+                navigate(assets.first(), 0, i->text(3));
         } else if (context && context().root == reportRoot) {
-            navigate(report.diagnostics[i->data(0, Qt::UserRole).toInt()].file);
+            const auto diagnostic = report.diagnostics[i->data(0, Qt::UserRole).toInt()];
+            navigate(diagnostic.file, diagnostic.line, diagnostic.message);
         }
     });
     QObject::connect(problems, &QTreeWidget::itemActivated, this, [this] { open->click(); });
@@ -148,14 +233,30 @@ ResourceTools::ResourceTools(QWidget *p) : QWidget(p) {
     QObject::connect(fixOne, &QPushButton::clicked, this, &ResourceTools::fixSelected);
     QObject::connect(fixAll, &QPushButton::clicked, this, &ResourceTools::fixAllSafe);
     QObject::connect(undoFix, &QPushButton::clicked, this, &ResourceTools::undoLastFix);
-    QObject::connect(exportText, &QPushButton::clicked, this, [this] { exportReport(false); });
-    QObject::connect(exportJson, &QPushButton::clicked, this, [this] { exportReport(true); });
 }
 ResourceTools::~ResourceTools() {
     if (cancel)
         cancel->store(true);
     if (watcher)
         watcher->future().waitForFinished();
+}
+void ResourceTools::projectChanged() {
+    if (cancel)
+        cancel->store(true);
+    ++population;
+    problems->clear();
+    reportRoot.clear();
+    report = {};
+    engine = {};
+    minecraftWarnings.clear();
+    filter->clear();
+    issueType->setCurrentIndex(0);
+    filterIssues();
+    select();
+    undoFix->setEnabled(false);
+    exportButton->setEnabled(false);
+    status->setToolTip({});
+    status->setText("Validate resources to see issues in the current pack.");
 }
 void ResourceTools::validate() {
     if (watcher || !context)
@@ -186,13 +287,19 @@ void ResourceTools::validate() {
     cancel = std::make_shared<std::atomic_bool>(false);
     ++population;
     run->setEnabled(false);
-    cancelButton->setEnabled(true);
+    run->hide();
+    cancelButton->show();
+    scope->setEnabled(false);
     repair->setEnabled(false);
     fixOne->setEnabled(false);
     fixAll->setEnabled(false);
-    exportText->setEnabled(false);
-    exportJson->setEnabled(false);
-    status->setText("Validating… cancellation is available.");
+    undoFix->setEnabled(false);
+    exportButton->setEnabled(false);
+    status->setToolTip({});
+    status->setText("Validating resources…");
+    clearFilters->hide();
+    if (!visibleIssues)
+        empty->setText("Validating resources…");
     watcher = new QFutureWatcher<QPair<mc::ValidationEngine, mc::ValidationReport>>(this);
     auto active = watcher;
     auto cancellation = cancel;
@@ -208,7 +315,7 @@ void ResourceTools::validate() {
         progress->setValue(completed->load());
     });
     progressTimer->start(100);
-    QObject::connect(active, &QFutureWatcherBase::finished, this, [this, active, c, progressTimer] {
+    QObject::connect(active, &QFutureWatcherBase::finished, this, [this, active, c, progressTimer, generation = population] {
         progressTimer->stop();
         progressTimer->deleteLater();
         progress->hide();
@@ -216,28 +323,28 @@ void ResourceTools::validate() {
         watcher = nullptr;
         active->deleteLater();
         run->setEnabled(true);
-        cancelButton->setEnabled(false);
-        if (!context || context().root != c.root) {
-            status->setText("Project changed; stale results discarded.");
+        run->show();
+        cancelButton->hide();
+        scope->setEnabled(true);
+        if (generation != population) {
+            filterIssues();
             return;
         }
+        if (!context || context().root != c.root) {
+            projectChanged();
+            return;
+        }
+        problems->clear();
         engine = std::move(result.first);
         report = std::move(result.second);
         reportRoot = c.root;
         ++population;
-        problems->clear();
         populateMinecraft();
         populate();
-        exportText->setEnabled(true);
-        exportJson->setEnabled(true);
-        refreshAutofixes();
-        status->setText(QString("%1 files · %2 issues · %3 ms · %4 cached%5%6")
-                            .arg(report.files)
-                            .arg(report.diagnostics.size())
-                            .arg(report.milliseconds)
-                            .arg(report.reused)
-                            .arg(report.canceled ? " · canceled" : "",
-                                 report.truncated ? " · partial (budget)" : ""));
+        exportButton->setEnabled(true);
+        refreshUndo();
+        status->setText(reportSummary(report));
+        status->setToolTip(QString("Validation took %1 ms · %2 cached").arg(report.milliseconds).arg(report.reused));
     });
     active->setFuture(QtConcurrent::run([previous = std::move(previous), c, library, selected,
                                          cancellation, completed, total]() mutable {
@@ -255,10 +362,13 @@ void ResourceTools::setMinecraftWarnings(const QList<testing::ResourceWarning> &
     if (minecraftWarnings == warnings)
         return;
     minecraftWarnings = warnings;
+    if (auto item = problems->currentItem(); item && item->data(0, MinecraftAssetRole).isValid())
+        problems->setCurrentItem(nullptr);
     for (int row = problems->topLevelItemCount() - 1; row >= 0; --row)
         if (problems->topLevelItem(row)->data(0, MinecraftAssetRole).isValid())
             delete problems->takeTopLevelItem(row);
     populateMinecraft();
+    filterIssues();
 }
 
 void ResourceTools::populateMinecraft() {
@@ -271,7 +381,8 @@ void ResourceTools::populateMinecraft() {
             {mc::severityName(severity), file, {}, warning.text, {}, "Minecraft"});
         item->setData(0, MinecraftAssetRole, warning.assets);
         item->setData(0, SeverityRole, int(severity));
-        item->setToolTip(1, warning.text);
+        item->setToolTip(1, warning.assets.join('\n'));
+        item->setToolTip(3, warning.text);
         toneSeverity(item);
         problems->insertTopLevelItem(row++, item);
     }
@@ -288,27 +399,80 @@ void ResourceTools::populate(int offset) {
         item->setData(0, Qt::UserRole, i);
         item->setData(0, SeverityRole, int(d.severity));
         toneSeverity(item);
+        item->setToolTip(1, d.file);
         item->setToolTip(3, d.message);
         item->setToolTip(4, d.suggestion);
         problems->addTopLevelItem(item);
     }
+    filterIssues(offset == 0 ? 0 : offset + int(minecraftWarnings.size()));
     if (end < report.diagnostics.size())
         QTimer::singleShot(0, this, [this, end, generation = population] {
             if (generation == population)
                 populate(end);
         });
-    else {
-        problems->setColumnWidth(1, 260);
-        problems->setColumnWidth(2, 150);
-        problems->setColumnWidth(3, 350);
+}
+
+void ResourceTools::filterIssues(int first) {
+    if (!first) {
+        visibleIssues = 0;
+        visibleSafeFixes.clear();
     }
+    const int type = issueType->currentData().toInt();
+    const auto terms = filter->text().simplified().split(' ', Qt::SkipEmptyParts);
+    const int count = problems->topLevelItemCount();
+    for (int row = first; row < count; ++row) {
+        auto item = problems->topLevelItem(row);
+        const bool minecraft = item->data(0, MinecraftAssetRole).isValid();
+        const int index = item->data(0, Qt::UserRole).toInt();
+        const auto *d = minecraft ? nullptr : &report.diagnostics.at(index);
+        const bool safe = d && d->fix.valid() && d->fix.safe && !d->replacement.isEmpty();
+        bool show = type == AllIssues || type == item->data(0, SeverityRole).toInt() ||
+                    (type == SafeFixes && safe) || (type == MinecraftIssues && minecraft);
+        if (show && !terms.isEmpty()) {
+            QStringList fields;
+            for (int col = 0; col <= SourceColumn; ++col)
+                fields << item->text(col);
+            if (d)
+                fields << d->code << d->affected;
+            else
+                fields << item->data(0, MinecraftAssetRole).toStringList();
+            const auto text = fields.join(' ');
+            for (const auto &term : terms)
+                if (!text.contains(term, Qt::CaseInsensitive)) {
+                    show = false;
+                    break;
+                }
+        }
+        if (!show && problems->currentItem() == item)
+            problems->setCurrentItem(nullptr);
+        item->setHidden(!show);
+        if (show) {
+            ++visibleIssues;
+            if (safe)
+                visibleSafeFixes.append(index);
+        }
+    }
+    const bool filtered = type != AllIssues || !terms.isEmpty();
+    matchCount->setText(filtered ? QString("%1 of %2").arg(visibleIssues).arg(count) : QString());
+    matchCount->setVisible(filtered);
+    fixAll->setText(filtered ? QString("Apply Safe Fixes (%1)").arg(visibleSafeFixes.size()) : "Fix All Safe");
+    const bool ready = count == report.diagnostics.size() + minecraftWarnings.size();
+    fixAll->setEnabled(ready && !watcher && !visibleSafeFixes.isEmpty());
+    empty->setVisible(visibleIssues == 0);
+    clearFilters->setVisible(!visibleIssues && count && ready && filtered && !watcher);
+    if (!visibleIssues)
+        empty->setText(watcher || !ready ? "Loading issues…"
+                       : count ? "No issues match these filters."
+                       : reportRoot.isEmpty() ? "Press F8 to validate resources."
+                       : report.canceled || report.truncated ? "No issues in the files checked so far."
+                                                             : "No issues found in the selected scope.");
 }
 void ResourceTools::select() {
     auto i = problems->currentItem();
     open->setEnabled(false);
     repair->setEnabled(false);
     fixOne->setEnabled(false);
-    if (!i) {
+    if (!i || i->isHidden()) {
         detail->hide();
         return;
     }
@@ -331,15 +495,25 @@ void ResourceTools::select() {
     if (d.fix.valid())
         detail->setText(detail->text() + "\nAutofix: " + d.fix.description + (d.fix.safe ? " (safe)" : " (review first)"));
 }
-void ResourceTools::refreshAutofixes() {
-    bool anySafe = false;
-    for (const auto &d : report.diagnostics)
-        anySafe |= d.fix.valid() && d.fix.safe && !d.replacement.isEmpty();
-    fixAll->setEnabled(!watcher && anySafe);
-    undoFix->setEnabled(!reportRoot.isEmpty() && !mc::latestFixJournal(reportRoot).isEmpty());
+void ResourceTools::refreshUndo() {
+    undoFix->setEnabled(!watcher && !reportRoot.isEmpty() && !mc::latestFixJournal(reportRoot).isEmpty());
 }
-void ResourceTools::applyAutofixes(const QVector<int> &findings, const QString &what) {
-    if (findings.isEmpty() || !context || context().root != reportRoot)
+void ResourceTools::revalidateAfterEdit() {
+    engine = {};
+    // Wait for the index to pick up the change. A new validation or project switch
+    // supersedes this request, even when the same folder is reopened.
+    QTimer::singleShot(400, this, [this, generation = population, root = reportRoot] {
+        if (generation == population && !watcher && context && context().root == root)
+            validate();
+    });
+}
+bool ResourceTools::reportCurrent(quint64 generation) const {
+    // Modal reviews run an event loop. A delayed validation or pack change can
+    // replace both the diagnostics and their row numbers during confirmation.
+    return generation == population && !watcher && !reportRoot.isEmpty() && context && context().root == reportRoot;
+}
+void ResourceTools::applyAutofixes(quint64 generation, const QVector<int> &findings, const QString &what) {
+    if (findings.isEmpty() || !reportCurrent(generation))
         return;
     QVector<mc::Diagnostic> chosen;
     for (const auto index : findings)
@@ -350,26 +524,23 @@ void ResourceTools::applyAutofixes(const QVector<int> &findings, const QString &
         return;
     }
     const int applied = batch.count("applied"), failed = batch.count("failed");
-    status->setText(QString("%1: %2 fix(es) applied%3 · Undo last fix restores the originals")
-                        .arg(what).arg(applied).arg(failed ? QString(" · %1 not applicable").arg(failed) : QString()));
+    const auto count = applied == 1 ? QString("1 fix applied") : QString("%1 fixes applied").arg(applied);
+    status->setText(QString("%1 · %2%3 · Undo last fix restores the originals")
+                        .arg(what, count, failed ? QString(" · %1 not applicable").arg(failed) : QString()));
     if (applied) {
-        engine = {};
         if (changed)
             changed(batch.files);
-        // Show what is left once the index has seen the new files.
-        QTimer::singleShot(400, this, [this, root = reportRoot] {
-            if (!watcher && context && context().root == root)
-                validate();
-        });
+        revalidateAfterEdit();
     }
-    refreshAutofixes();
+    refreshUndo();
 }
 void ResourceTools::fixSelected() {
     auto i = problems->currentItem();
     if (!i || i->data(0, MinecraftAssetRole).isValid())
         return;
     const int index = i->data(0, Qt::UserRole).toInt();
-    const auto &d = report.diagnostics[index];
+    const auto generation = population;
+    const auto d = report.diagnostics[index];
     if (!d.fix.valid() || d.replacement.isEmpty())
         return;
     if (!d.fix.safe &&
@@ -377,25 +548,24 @@ void ResourceTools::fixSelected() {
                               "\nThis fix can change how the pack behaves. Apply it? It can be undone.",
                               QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel) != QMessageBox::Yes)
         return;
-    applyAutofixes({index}, d.fix.description);
+    applyAutofixes(generation, {index}, d.fix.description);
 }
 void ResourceTools::fixAllSafe() {
-    QVector<int> findings;
-    for (int i = 0; i < report.diagnostics.size(); ++i) {
-        const auto &d = report.diagnostics[i];
-        if (d.fix.valid() && d.fix.safe && !d.replacement.isEmpty())
-            findings.append(i);
-    }
+    const auto generation = population;
+    const auto findings = visibleSafeFixes;
     if (findings.isEmpty())
         return;
-    if (QMessageBox::question(this, "Fix all safe problems",
-                              QString("Apply %1 safe fix(es)? Originals are journaled and \"Undo last fix\" restores them.")
-                                  .arg(findings.size()),
+    const auto question = findings.size() == 1 ? QString("Apply this safe fix?")
+                                               : QString("Apply %1 safe fixes in this list?").arg(findings.size());
+    if (QMessageBox::question(this, fixAll->text(), question + " Undo last fix restores the originals.",
                               QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Yes) != QMessageBox::Yes)
         return;
-    applyAutofixes(findings, "Fix All Safe");
+    applyAutofixes(generation, findings, fixAll->text());
 }
 void ResourceTools::undoLastFix() {
+    const auto generation = population;
+    if (!reportCurrent(generation))
+        return;
     const auto journal = mc::latestFixJournal(reportRoot);
     if (journal.isEmpty())
         return;
@@ -404,6 +574,8 @@ void ResourceTools::undoLastFix() {
                               "the undo stops.",
                               QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel) != QMessageBox::Yes)
         return;
+    if (!reportCurrent(generation))
+        return;
     QString error;
     QStringList files;
     if (!mc::undoFixes(reportRoot, journal, &error, &files)) {
@@ -411,15 +583,15 @@ void ResourceTools::undoLastFix() {
         return;
     }
     status->setText("Last fix undone");
-    engine = {};
     if (changed)
         changed(files);
-    refreshAutofixes();
+    revalidateAfterEdit();
+    refreshUndo();
 }
 void ResourceTools::fix() {
     auto i = problems->currentItem();
-    if (!i || i->data(0, MinecraftAssetRole).isValid() || !context ||
-        context().root != reportRoot)
+    const auto generation = population;
+    if (!i || i->data(0, MinecraftAssetRole).isValid() || !reportCurrent(generation))
         return;
     auto d = report.diagnostics[i->data(0, Qt::UserRole).toInt()];
     if (d.replacement.isEmpty())
@@ -444,15 +616,15 @@ void ResourceTools::fix() {
                      &QDialog::accept);
     QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
     dialog.resize(700, 530);
-    if (dialog.exec() != QDialog::Accepted)
+    if (dialog.exec() != QDialog::Accepted || !reportCurrent(generation))
         return;
     auto result = mc::applyRepair(reportRoot, d);
     status->setText(result.applied ? "Repair saved · backup: " + result.backup : result.error);
     if (result.applied) {
-        engine = {};
         repair->setEnabled(false);
         if (changed)
             changed({d.file});
+        revalidateAfterEdit();
     }
 }
 void ResourceTools::exportReport(bool json) {
@@ -467,9 +639,10 @@ void ResourceTools::exportReport(bool json) {
     auto rev = Revision::read(path);
     auto snapshot = report;
     auto watcher = new QFutureWatcher<QString>(this);
-    QObject::connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher] {
-        status->setText(watcher->result().isEmpty() ? "Validation report exported"
-                                                    : watcher->result());
+    QObject::connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, generation = population] {
+        if (generation == population)
+            status->setText(watcher->result().isEmpty() ? "Validation report exported"
+                                                        : watcher->result());
         watcher->deleteLater();
     });
     watcher->setFuture(QtConcurrent::run([path, rev, snapshot, json] {
@@ -478,100 +651,5 @@ void ResourceTools::exportReport(bool json) {
                     rev, &e);
         return e;
     }));
-}
-void createAssetDialog(const ResourceContext &c, QWidget *parent,
-                       const std::function<void(const QStringList &)> &created) {
-    if (c.root.isEmpty() || !c.library) {
-        QMessageBox::information(parent, "Create asset", "Open a resource pack first.");
-        return;
-    }
-    QDialog dialog(parent);
-    dialog.setObjectName("createAssetDialog");
-    dialog.setWindowTitle("Create Minecraft asset");
-    auto v = new QVBoxLayout(&dialog);
-    auto form = new QFormLayout;
-    v->addLayout(form);
-    auto type = new QComboBox;
-    type->setObjectName("assetType");
-    type->addItems({"Block model", "Item model", "Basic blockstate", "Item model definition",
-                    "Texture template", "Animated texture", "Model / texture pair"});
-    form->addRow("Create", type);
-    auto id = new QLineEdit("nova:block/new_model");
-    id->setObjectName("assetIdentifier");
-    form->addRow("Namespace:path", id);
-    auto shape = new QComboBox;
-    shape->setObjectName("assetTemplate");
-    shape->addItems({"Full cube", "Single cuboid", "Crossed planes", "Flat item", "Layered item",
-                     "Multi-element block"});
-    form->addRow("Template", shape);
-    auto ref = new QLineEdit;
-    ref->setObjectName("assetReference");
-    ref->setPlaceholderText("Texture ID; blockstate/item definition: model ID");
-    form->addRow("Association", ref);
-    auto size = new QSpinBox;
-    size->setRange(1, 1024);
-    size->setValue(16);
-    form->addRow("Texture size", size);
-    auto info = new QLabel("Target " + c.library->version() +
-                           " · Original procedural artwork only. Existing files are preserved.");
-    info->setWordWrap(true);
-    v->addWidget(info);
-    auto preview = new QPlainTextEdit;
-    preview->setReadOnly(true);
-    preview->setObjectName("assetPlan");
-    v->addWidget(preview, 1);
-    auto row = new QHBoxLayout;
-    v->addLayout(row);
-    auto plan = new QPushButton("Preview planned files");
-    plan->setObjectName("previewAssetPlan");
-    auto apply = new QPushButton("Create");
-    apply->setObjectName("createAssetApply");
-    apply->setEnabled(false);
-    auto close = new QPushButton("Cancel");
-    row->addWidget(plan);
-    row->addWidget(apply);
-    row->addWidget(close);
-    mc::CreationPlan pending;
-    auto invalidate = [&] {
-        apply->setEnabled(false);
-        pending = {};
-    };
-    QObject::connect(type, &QComboBox::currentIndexChanged, &dialog, invalidate);
-    QObject::connect(id, &QLineEdit::textChanged, &dialog, invalidate);
-    QObject::connect(shape, &QComboBox::currentIndexChanged, &dialog, invalidate);
-    QObject::connect(ref, &QLineEdit::textChanged, &dialog, invalidate);
-    QObject::connect(size, &QSpinBox::valueChanged, &dialog, invalidate);
-    QObject::connect(plan, &QPushButton::clicked, &dialog, [&] {
-        mc::CreationRequest r;
-        r.type = mc::AssetType(type->currentIndex());
-        r.shape = mc::ModelTemplate(shape->currentIndex());
-        r.id = id->text();
-        r.texture = ref->text();
-        r.textureSize = size->value();
-        r.version = c.library->version();
-        pending = mc::planCreation(c.root, r);
-        QString text = pending.error;
-        for (const auto &f : pending.files)
-            text += f.relative + " (" + QString::number(f.bytes.size()) + " bytes)\n" +
-                    (f.relative.endsWith(".json") || f.relative.endsWith(".mcmeta")
-                         ? QString::fromUtf8(f.bytes)
-                         : "Original checker texture\n");
-        preview->setPlainText(text);
-        apply->setEnabled(pending.valid());
-    });
-    QObject::connect(apply, &QPushButton::clicked, &dialog, [&] {
-        const auto result = mc::executeCreation(pending);
-        if (created && !result.written.isEmpty())
-            created(result.written);
-        if (result.complete)
-            dialog.accept();
-        else {
-            info->setText(result.error + "\nRecovery journal: " + result.journal);
-            apply->setEnabled(false);
-        }
-    });
-    QObject::connect(close, &QPushButton::clicked, &dialog, &QDialog::reject);
-    dialog.resize(650, 570);
-    dialog.exec();
 }
 } // namespace nova

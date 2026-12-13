@@ -79,6 +79,38 @@ class McpDialogUiTests : public QObject {
         for (auto it = previous.cbegin(); it != previous.cend(); ++it)
             it.value() ? qputenv(it.key(), *it.value()) : qunsetenv(it.key());
     }
+    void compactAccessReview() {
+        QElapsedTimer started;
+        started.start();
+        Window window(root, {}, started);
+        window.show();
+        auto dialog = openDialog(window, 0);
+        QVERIFY(dialog && QTest::qWaitForWindowExposed(dialog));
+        auto scroll = dialog->findChild<QScrollArea *>("mcpAccessScroll");
+        auto toggle = dialog->findChild<QToolButton *>("mcpReviewToggle");
+        auto actions = dialog->findChild<QPushButton *>("mcpReviewActions");
+        QVERIFY(scroll && actions && toggle);
+        dialog->resize(460, 440);
+        QTRY_COMPARE(dialog->height(), 440);
+        toggle->click();
+        QVERIFY(!dialog->findChild<QListWidget *>("mcpReviewStages")->isVisible());
+        QVERIFY(!dialog->findChild<QPushButton *>("mcpReviewOpen")->isVisible());
+        QVERIFY(!dialog->findChild<QPushButton *>("mcpReviewCompare")->isVisible());
+        QVERIFY(!dialog->findChild<QPushButton *>("mcpReviewNextIssue")->isVisible());
+        QCOMPARE(actions->text(), "Validation");
+        QVERIFY(actions->menu()->actions().at(1)->isEnabled());
+        QTRY_VERIFY(scroll->verticalScrollBar()->maximum() > 0);
+        QTRY_VERIFY(scroll->viewport()->rect().contains(actions->mapTo(scroll->viewport(), actions->rect().bottomRight())));
+        QCOMPARE(dialog->height(), 440);
+        QCOMPARE(scroll->horizontalScrollBar()->maximum(), 0);
+        QCOMPARE(toggle->arrowType(), Qt::DownArrow);
+        capture(dialog, "compact-review");
+        toggle->click();
+        QVERIFY(!actions->isVisible());
+        QCOMPARE(toggle->arrowType(), Qt::RightArrow);
+        dialog->close();
+        QVERIFY(window.close());
+    }
     void sectionsAndBoundedAgentSelector() {
         QElapsedTimer started;
         started.start();

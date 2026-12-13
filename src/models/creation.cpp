@@ -89,14 +89,27 @@ CreationPlan planCreation(const QString &root, const CreationRequest &r) {
         p.error = "Choose a valid namespace:path, supported target and 1–1024 texture size";
         return p;
     }
+    const bool block = r.type == AssetType::BlockSet;
+    const bool item = r.type == AssetType::ItemSet;
+    const bool linked = block || item;
+    if (!r.artwork.isNull() && (!linked || !r.texture.isEmpty() ||
+        r.artwork.width() > 256 || r.artwork.height() > 256)) {
+        p.error = "Choose a block or item set with a new texture up to 256 × 256.";
+        return p;
+    }
+    const auto modelId = linked ? Location{id.nameSpace, (block ? "block/" : "item/") + id.path} : id;
+    if (linked && !Location::parse(modelId.id()).valid()) {
+        p.error = "Choose a shorter block or item ID.";
+        return p;
+    }
     QString kind = "models";
     if (r.type == AssetType::Blockstate)
         kind = "blockstates";
     if (r.type == AssetType::ItemDefinition)
         kind = "items";
-    const bool pair = r.type == AssetType::ModelTexturePair;
+    const bool pair = r.type == AssetType::ModelTexturePair || (linked && r.texture.isEmpty());
     const bool image = r.type == AssetType::Texture || r.type == AssetType::AnimatedTexture || pair;
-    const QString texture = r.texture.isEmpty() ? id.id() : r.texture;
+    const QString texture = r.texture.isEmpty() ? modelId.id() : r.texture;
     if (!Location::parse(texture).valid()) {
         p.error = "Invalid texture/model reference";
         return p;
@@ -107,16 +120,25 @@ CreationPlan planCreation(const QString &root, const CreationRequest &r) {
             model = {{"variants", QJsonObject{{"", QJsonObject{{"model", texture}}}}}};
         if (r.type == AssetType::ItemDefinition)
             model = {{"model", QJsonObject{{"type", "minecraft:model"}, {"model", texture}}}};
-        p.files.append({id.asset(kind), QJsonDocument(model).toJson()});
+        p.files.append({modelId.asset(kind), QJsonDocument(model).toJson()});
+        if (linked) {
+            const auto association = block
+                ? QJsonObject{{"variants", QJsonObject{{"", QJsonObject{{"model", modelId.id()}}}}}}
+                : QJsonObject{{"model", QJsonObject{{"type", "minecraft:model"}, {"model", modelId.id()}}}};
+            p.files.append({id.asset(block ? "blockstates" : "items"), QJsonDocument(association).toJson()});
+        }
     }
     if (image) {
         const auto target = pair ? Location::parse(texture) : id;
         const bool animated = r.type == AssetType::AnimatedTexture;
-        QImage im(r.textureSize, r.textureSize * (animated ? 2 : 1), QImage::Format_RGBA8888);
-        for (int y = 0; y < im.height(); ++y)
-            for (int x = 0; x < im.width(); ++x)
-                im.setPixelColor(
-                    x, y, ((x / 4 + y / 4) % 2) ? QColor(95, 140, 155) : QColor(165, 195, 200));
+        auto im = r.artwork;
+        if (im.isNull()) {
+            im = QImage(r.textureSize, r.textureSize * (animated ? 2 : 1), QImage::Format_RGBA8888);
+            for (int y = 0; y < im.height(); ++y)
+                for (int x = 0; x < im.width(); ++x)
+                    im.setPixelColor(
+                        x, y, ((x / 4 + y / 4) % 2) ? QColor(95, 140, 155) : QColor(165, 195, 200));
+        }
         QByteArray bytes;
         QBuffer b(&bytes);
         b.open(QIODevice::WriteOnly);

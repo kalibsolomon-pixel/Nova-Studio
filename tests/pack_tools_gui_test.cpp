@@ -5,6 +5,7 @@
 #include "harmonizer_dialog.h"
 #include "migrate_dialog.h"
 #include "resourcetools.h"
+#include "theme.h"
 #include <QApplication>
 #include <QComboBox>
 #include <QDialog>
@@ -13,6 +14,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QMessageBox>
+#include <QMenu>
 #include <QPushButton>
 #include <QSignalSpy>
 #include <QSlider>
@@ -45,6 +47,14 @@ class PackToolsGuiTest : public QObject {
     Q_OBJECT
     QTemporaryDir dir;
     QString root;
+    ResourceContext packContext() const {
+        ResourceContext context;
+        context.root = root;
+        context.index = Index::scan(root);
+        context.library = std::make_shared<mc::Library>("1.21.11");
+        context.library->update(root, context.index);
+        return context;
+    }
     // Answers the next message box (the confirmations of the tools) with `button`.
     void answerNextBox(QMessageBox::StandardButton button = QMessageBox::Yes) {
         auto timer = new QTimer(this);
@@ -76,20 +86,114 @@ class PackToolsGuiTest : public QObject {
         write(root + "/pack.mcmeta", R"({"pack":{"description":"Tools","pack_format":75,"min_format":[75,0],"max_format":[75,0]}})");
     }
 
+    void filtersLiveWarningsAndClearsHiddenSelection() {
+        ResourceTools tools;
+        tools.show();
+        auto list = tools.findChild<QTreeWidget *>("problemsList");
+        auto filter = tools.findChild<QLineEdit *>("problemFilter");
+        auto type = tools.findChild<QComboBox *>("problemType");
+        auto count = tools.findChild<QLabel *>("problemCount");
+        auto open = tools.findChild<QPushButton *>("openProblemAsset");
+        QVERIFY(list && filter && type && count && open);
+        QVERIFY(!list->isColumnHidden(3));
+        tools.setMinecraftWarnings({{"ERROR: Cannot load model", {"a.json", "b.json"}},
+                                    {"Missing texture", {"block/red.png"}}});
+        filter->setText("B.json LOAD");
+        QCOMPARE(count->text(), "1 of 2");
+        QVERIFY(!list->topLevelItem(0)->isHidden());
+        QVERIFY(list->topLevelItem(1)->isHidden());
+        QTest::keyClick(filter, Qt::Key_Return);
+        QCOMPARE(list->currentItem(), list->topLevelItem(0));
+        QVERIFY(open->isEnabled());
+        type->setCurrentText("Warnings");
+        QCOMPARE(count->text(), "0 of 2");
+        QVERIFY(!list->currentItem() && !open->isEnabled());
+        QVERIFY(tools.findChild<QLabel *>("problemDetail")->isHidden());
+        auto clear = tools.findChild<QPushButton *>("clearProblemFilters");
+        QVERIFY(clear && !clear->isHidden());
+        clear->click();
+        QVERIFY(filter->text().isEmpty() && type->currentIndex() == 0);
+        QVERIFY(clear->isHidden() && count->isHidden());
+        type->setCurrentText("Warnings");
+        QCOMPARE(count->text(), "1 of 2");
+        tools.setMinecraftWarnings({{"ERROR: Bad model", {"c.json"}}});
+        QCOMPARE(count->text(), "0 of 1");
+        type->setCurrentText("Minecraft");
+        QCOMPARE(count->text(), "1 of 1");
+        tools.setMinecraftWarnings({});
+        QCOMPARE(count->text(), "0 of 0");
+    }
+    void filteredSafeFixesOnlyTouchMatchingFiles() {
+        const QString first = root + "/assets/nova/models/block/first.json";
+        const QString second = root + "/assets/nova/models/block/second.json";
+        write(first, model());
+        write(second, model());
+        const auto evidence = qEnvironmentVariable("NOVA_PACK_TOOLS_EVIDENCE");
+        if (!evidence.isEmpty())
+            ui::apply(ui::tokens(true, "violet"));
+        ResourceTools tools;
+        tools.context = [this] { return packContext(); };
+        tools.resize(1100, 340);
+        tools.show();
+        auto list = tools.findChild<QTreeWidget *>("problemsList");
+        auto filter = tools.findChild<QLineEdit *>("problemFilter");
+        auto type = tools.findChild<QComboBox *>("problemType");
+        auto fix = tools.findChild<QPushButton *>("fixAllSafe");
+        auto undo = tools.findChild<QPushButton *>("undoLastFix");
+        auto run = tools.findChild<QPushButton *>("runValidation");
+        type->setCurrentText("Safe fixes");
+        filter->setText("FIRST.json uv");
+        tools.validate();
+        QTRY_VERIFY(run->isEnabled());
+        QVERIFY(fix->isEnabled());
+        auto exportButton = tools.findChild<QPushButton *>("exportValidationReport");
+        QVERIFY(exportButton && exportButton->isEnabled());
+        QCOMPARE(exportButton->menu()->actions().size(), 2);
+        QVERIFY(tools.findChild<QLabel *>("validationStatus")->text().contains("files checked"));
+        if (!evidence.isEmpty()) {
+            QApplication::processEvents();
+            QVERIFY(tools.grab().save(evidence + "/problems.png"));
+            filter->setText("nonexistent");
+            tools.resize(780, 270);
+            ui::apply(ui::tokens(false, "blue"));
+            QApplication::processEvents();
+            QVERIFY(tools.grab().save(evidence + "/problems-empty.png"));
+            filter->setText("FIRST.json uv");
+        }
+        // Revalidation while the confirmation is open invalidates its row numbers.
+        QTimer::singleShot(0, &tools, [&] { tools.validate(); });
+        answerNextBox();
+        fix->click();
+        QTRY_VERIFY(run->isEnabled());
+        QCOMPARE(read(first), model());
+        QCOMPARE(read(second), model());
+        QVERIFY(fix->isEnabled());
+        answerNextBox();
+        fix->click();
+        QVERIFY(undo->isEnabled());
+        QVERIFY(read(first) != model());
+        QCOMPARE(json(first)["parent"].toString(), QString("block\\cube"));
+        QCOMPARE(read(second), model());
+        tools.projectChanged();
+        QVERIFY(!fix->isEnabled() && !undo->isEnabled());
+        QVERIFY(!exportButton->isEnabled());
+        QCOMPARE(list->topLevelItemCount(), 0);
+        QVERIFY(filter->text().isEmpty());
+        QCOMPARE(type->currentIndex(), 0);
+        tools.validate();
+        tools.projectChanged();
+        QTRY_VERIFY(run->isEnabled());
+        QCOMPARE(list->topLevelItemCount(), 0);
+        QVERIFY(!undo->isEnabled());
+        QVERIFY(tools.findChild<QLabel *>("problemsEmpty")->text().contains("F8"));
+    }
     void problemsPanelFixesAndUndoes() {
         write(root + "/assets/nova/models/block/cube.json", model());
         const auto original = read(root + "/assets/nova/models/block/cube.json");
         ResourceTools tools;
         QStringList changed;
         tools.changed = [&](const QStringList &files) { changed += files; };
-        tools.context = [&] {
-            ResourceContext context;
-            context.root = root;
-            context.index = Index::scan(root);
-            context.library = std::make_shared<mc::Library>("1.21.11");
-            context.library->update(root, context.index);
-            return context;
-        };
+        tools.context = [this] { return packContext(); };
         tools.show();
         auto run = tools.findChild<QPushButton *>("runValidation");
         auto fixOne = tools.findChild<QPushButton *>("fixProblem");

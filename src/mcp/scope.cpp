@@ -74,6 +74,19 @@ bool logicalAsset(const QString &path) {
             return false;
     return true;
 }
+QString creationAssetPath(const QString &nameSpace, const QString &logical, bool model) {
+    static const QRegularExpression ns("^[a-z0-9_.-]{1,64}$");
+    static const QRegularExpression path("^[a-z0-9_./-]{1,200}$");
+    if (!ns.match(nameSpace).hasMatch() || !path.match(logical).hasMatch() || logical.endsWith(".png") ||
+        logical.endsWith(".mcmeta") || (model && logical.endsWith(".json")))
+        return {};
+    for (const auto &part : logical.split('/'))
+        if (part == ".nova" || part.endsWith('.'))
+            return {};
+    const auto asset = "assets/" + nameSpace + (model ? "/models/" : "/textures/") +
+                       logical + (model ? ".json" : ".png");
+    return logicalAsset(asset) ? asset : QString{};
+}
 struct Scope::Handles {
     QString root;
     QByteArray id;

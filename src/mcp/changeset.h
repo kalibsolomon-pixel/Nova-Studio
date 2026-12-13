@@ -91,11 +91,15 @@ struct ChangeEntry {
     Status status = Status::Pending;
     int edits = 0;
     bool contiguous = true; // no other change came between the agent's edits
+    bool savedSinceCreation = false;
     // ACP proposals: the permission request this entry answers.
     QJsonValue permission;
     QString allowOption, rejectOption;
     QStringList allowing; // every option id that allows (answers given in the agent window)
     bool proposal() const { return permission.isString() || permission.isDouble(); }
+    bool newDocument() const {
+        return edits && !before.exists && before.draft.isNull() && !after.draft.isNull();
+    }
 };
 QString statusText(ChangeEntry::Status status);
 
@@ -124,6 +128,8 @@ class ChangesetQueue : public QObject {
     void end(); // the run finished; its entries stay for review
     // Around each committed agent edit of one asset.
     void beforeEdit(const QString &path);
+    void discardedDraft(const QString &path, const QUuid &instance);
+    void savedDraft(const QUuid &instance);
     void afterEdit(const QString &path, const QString &tool, const QString &summary = {}, bool created = false);
     // ACP: a permission request that edits pack files becomes pending proposals. False when it names
     // none (the caller keeps asking in its own way).
@@ -135,8 +141,8 @@ class ChangesetQueue : public QObject {
 
     bool accept(int index, QString *error = nullptr);
     bool reject(int index, QString *error = nullptr);
-    int acceptAll(QStringList *errors = nullptr);
-    int rejectAll(QStringList *errors = nullptr);
+    int acceptAll(QStringList *errors = nullptr, bool pendingOnly = false);
+    int rejectAll(QStringList *errors = nullptr, bool pendingOnly = false);
     // Closes the changeset once every entry is decided: the accepted ones become one undo group.
     bool apply(QString *error = nullptr);
     bool canUndo() const;
@@ -149,6 +155,7 @@ class ChangesetQueue : public QObject {
 
   signals:
     void changed();
+    void closeDraft(QString path, QUuid instance);
     void permissionDecided(const QJsonValue &requestId, const QString &optionId);
 
   private:

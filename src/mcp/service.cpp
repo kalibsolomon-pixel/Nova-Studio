@@ -12,6 +12,126 @@
 #include <qt_windows.h>
 
 namespace nova::mcp {
+QJsonObject Service::agentContext(const QString &asset, const QStringList &targets) {
+    if (!authenticated || stale || shuttingDown || root.isEmpty())
+        return {};
+    Snapshot current;
+    current.root = root;
+    current.rootIdentity = rootIdentity;
+    current.projectId = projectId;
+    current.generation = generation;
+    current.idKey = idKey;
+    if (!snapshot(current, "nova.workflow.prepare"))
+        return {};
+    Scope scope(root, rootIdentity);
+    const auto available = [&](const QString &path) {
+        if (!current.index.records.contains(path) || !logicalAsset(path))
+            return false;
+        if (current.provisional.contains(path))
+            return scope.vacant(path) && (!path.endsWith(".png") || scope.vacant(path + ".mcmeta"));
+        return bool(scope.open(path));
+    };
+    QJsonObject context{{"projectId", projectId}, {"generation", generation}, {"minecraftVersion", current.version},
+                        {"indexRevision", current.indexRevision}};
+    if (!asset.isEmpty() && current.revisions.contains(asset) && available(asset)) {
+        context["assetId"] = assetIdentifier(current, asset);
+        context["expectedRevision"] = current.revisions.value(asset);
+    }
+    if (!targets.isEmpty()) {
+        if (targets.size() > 64)
+            return {};
+        QJsonArray handles;
+        QHash<QString, QString> selected;
+        for (const auto &path : targets) {
+            if (!path.endsWith(".png") || !available(path))
+                return {};
+            const auto id = assetIdentifier(current, path);
+            selected.insert(id, path);
+            handles.append(QJsonObject{{"assetId", id},
+                                       {"expectedRevision", current.revisions.value(path, "current")}});
+        }
+        taskTargets = std::move(selected);
+        context["targets"] = handles;
+    }
+    return context;
+}
+static void copyDrawing(QJsonObject &arguments, const QJsonObject &drawing) {
+    for (const auto key : {"palette", "rows", "pngBase64"})
+        if (drawing.contains(key))
+            arguments[key] = drawing.value(key);
+}
+QJsonObject PixelOverlay::pixelArguments(const QJsonObject &drawing) const {
+    QJsonObject arguments{{"x", 0}, {"y", 0}, {"width", size.width()}, {"height", size.height()}, {"mode", "over"}};
+    copyDrawing(arguments, drawing);
+    return arguments;
+}
+QString Service::openPixelDraft(quint64 expectedGrant, const QString &destination, const QJsonObject &drawing,
+                                const std::optional<PixelOverlay> &overlay) {
+    const auto allowed = [&] {
+        return authenticated && editing && !stale && !shuttingDown && !root.isEmpty() && serial == expectedGrant;
+    };
+    if (!allowed() || !editHandler)
+        return "This drawing needs its original editing session.";
+    if (pendingEdit || worker || !queued.isEmpty())
+        return "Wait for the current Nova operation to finish, then try again.";
+    // The destination belongs to the user's task. The response supplies only pixels.
+    Request request;
+    if (overlay) {
+        const auto current = agentContext(destination);
+        if (overlay->revision.isEmpty() || current["expectedRevision"] != overlay->revision || !current.contains("assetId"))
+            return "The texture changed or closed. Request a fresh overlay before applying it.";
+        request.tool = "nova.texture.put_pixels";
+        request.arguments = overlay->pixelArguments(drawing);
+        request.arguments["assetId"] = current["assetId"];
+        request.arguments["expectedRevision"] = overlay->revision;
+        request.arguments["layer"] = overlay->layer.toString(QUuid::WithoutBraces);
+    } else {
+        const auto ns = destination.section('/', 1, 1);
+        auto path = destination.section('/', 3);
+        path.chop(4);
+        if (destination.isEmpty() || creationAssetPath(ns, path, false) != destination)
+            return "Choose a valid pack texture path.";
+        request.tool = "nova.texture.create_png";
+        request.arguments = {{"namespace", ns}, {"path", path}};
+        copyDrawing(request.arguments, drawing);
+    }
+    request.arguments["projectId"] = projectId;
+    request.arguments["generation"] = generation;
+    for (const auto &value : toolDefinitions()) {
+        const auto definition = value.toObject();
+        if (definition["name"] == request.tool) {
+            auto error = checkArguments(request.arguments, definition["inputSchema"].toObject());
+            if (!error.isEmpty())
+                return error.message;
+            break;
+        }
+    }
+    Snapshot current;
+    current.root = root;
+    current.rootIdentity = rootIdentity;
+    current.projectId = projectId;
+    current.generation = generation;
+    current.idKey = idKey;
+    if (!snapshot(current, request.tool))
+        return "Nova is updating the pack index. Try again shortly.";
+    Commit commit;
+    const auto result = editHandler(current, request, true, commit);
+    if (!commit || !allowed())
+        return result["error"].toObject()["message"].toString("Unable to prepare this draft.");
+    const auto published = commit();
+    if (published.contains("error"))
+        return published["error"].toObject()["message"].toString("Unable to open this draft.");
+    beginReview(request);
+    finishReview(published);
+    if (overlay && !published["changed"].toBool())
+        return "No pixels changed. Check the selection and the overlay's transparency.";
+    lastEdit = (overlay ? "Applied overlay · " : "Opened pixel art draft · ") + destination;
+    validationFindings.clear();
+    lastValidation = "Edited document has not been validated.";
+    emit changed();
+    return {};
+}
+
 bool readOnlyTool(const QString &tool) {
     // An allowlist: a tool added later is a mutation until it is listed here.
     static const QSet<QString> readOnlyTools{
@@ -90,6 +210,7 @@ void Service::withdrawOffer() {
         handoff::withdraw(std::exchange(offered, QString{}));
 }
 void Service::revoke() {
+    taskTargets.clear();
     clientFilter = nullptr;
     editing = false;
     withdrawOffer();
@@ -140,6 +261,7 @@ void Service::shutdown() {
     revoke();
 }
 void Service::projectChanged() {
+    taskTargets.clear();
     review = {};
     lastValidation.clear();
     validationFindings.clear();
@@ -291,7 +413,8 @@ void Service::receive() {
         const auto request = protocol.receive(line);
         if (request.tool == "nova.animation.edit" || request.tool == "nova.edit.batch" ||
             request.tool == "nova.edit.undo" || request.tool == "nova.edit.redo" ||
-            request.tool == "nova.asset.create" || request.tool == "nova.asset.preview_image" ||
+            request.tool == "nova.asset.create" || request.tool == "nova.texture.create_png" ||
+            request.tool == "nova.asset.preview_image" ||
             request.tool == "nova.workflow.execute" || request.tool == "nova.workflow.plan" ||
             request.tool == "nova.model.edit" || request.tool == "nova.uv.edit" ||
             !compactTextureCommand(request.tool).isEmpty())
@@ -364,11 +487,70 @@ void Service::updateReviewStage(qsizetype index, const QString &stageState, cons
         return;
     auto &stage = review.stages[index];
     stage.state = stageState;
+    if (stageState == "Rejected")
+        stage.message = result["error"].toObject()["message"].toString().left(600);
     const auto path = result["changeSummary"].toObject()["assetPath"].toString();
     if (!path.isEmpty())
         stage.path = path;
     stage.revision = result["revision"].toString(result["document"].toObject()["revision"].toString());
     stage.changed = result["changed"].toBool();
+    if (result.contains("assetId"))
+        stage.assetId = result["assetId"].toString();
+    if (stageState == "Committed" && (review.tool == "nova.texture.create_png" || review.tool == "nova.asset.create")) {
+        stage.outcome = result["status"] == "saved" ? "Saved" : "Draft created";
+        stage.operations = {review.tool == "nova.texture.create_png" ? "Create pixel art" : "Create asset"};
+    }
+}
+void Service::finishReview(const QJsonObject &result) {
+    const auto error = result["error"].toObject();
+    const auto code = error["code"].toString();
+    const auto details = error["details"].toObject();
+    if (review.tool == "nova.drafts.save" || review.tool == "nova.drafts.save_all") {
+        const auto response = code.isEmpty() ? result : details;
+        const auto saved = response["saved"].toArray(), failed = response["failed"].toArray();
+        if (code.isEmpty() || !failed.isEmpty() || !saved.isEmpty()) {
+            review.stages.clear();
+            const auto append = [this](const QJsonArray &rows, bool success) {
+                for (const auto &value : rows) {
+                    const auto row = value.toObject();
+                    ReviewStage stage;
+                    stage.path = row["path"].toString();
+                    stage.revision = row["revision"].toString();
+                    stage.state = success ? "Committed" : "Rejected";
+                    stage.outcome = success ? "Saved" : "Draft kept";
+                    stage.message = row["message"].toString();
+                    review.stages.append(stage);
+                }
+            };
+            append(failed, false);
+            append(saved, true);
+            review.state = review.stages.isEmpty() ? "Nothing to save" :
+                QString("%1 saved · %2 not saved").arg(saved.size()).arg(failed.size());
+            review.error = code;
+            return;
+        }
+    }
+    if (review.tool == "nova.texture.create_png" && details["draftPreserved"].toBool()) {
+        auto &stage = review.stages.first();
+        stage.path = details["path"].toString();
+        stage.assetId = details["assetId"].toString();
+        stage.revision = details["revision"].toString();
+        stage.state = "Committed";
+        stage.changed = true;
+        stage.outcome = "Draft kept";
+        stage.message = error["message"].toString();
+        stage.operations.clear();
+        review.state = "Save incomplete";
+        review.error = code;
+    } else if (!code.isEmpty())
+        stopReview(code, code != "operation_canceled" && code != "stale_project");
+    else if (review.tool == "nova.workflow.plan")
+        review.state = "Ready";
+    else {
+        updateReviewStage(0, "Committed", result);
+        review.state = "Completed";
+        review.error.clear();
+    }
 }
 void Service::stopReview(const QString &code, bool rejected) {
     if (review.state != "Preparing" && review.state != "Prepared" && review.state != "Executing")
@@ -424,6 +606,50 @@ QJsonObject Service::workflowResult(const QString &status, const QJsonObject &fa
     return result;
 }
 
+void Service::appendBulkPreview(const Snapshot &scope, const Workflow &progress, QJsonObject &response) {
+    QJsonArray ids, revisions;
+    for (const auto &value : progress.results) {
+        const auto row = value.toObject();
+        if (row["status"] != "committed")
+            continue;
+        ids.append(row["assetId"]);
+        revisions.append(row["revision"]);
+        if (ids.size() == 16)
+            break;
+    }
+    if (ids.isEmpty())
+        return;
+    // An optional image must never hide the outcomes of already committed edits.
+    try {
+        Commit unused;
+        Request request{pendingId, "nova.asset.preview_image", {{"assetIds", ids}, {"maxEdge", 64}}};
+        auto preview = editHandler(scope, request, false, unused);
+        if (preview.contains("error")) {
+            response["previewError"] = preview["error"];
+            return;
+        }
+        const auto tiles = preview["assets"].toArray();
+        for (int i = 0; i < ids.size(); ++i)
+            if (i >= tiles.size() || tiles.at(i)["assetId"] != ids.at(i) || tiles.at(i)["revision"] != revisions.at(i)) {
+                response["previewError"] = toolError("revision_conflict", "A texture changed before preview.")["error"];
+                return;
+            }
+        const auto image = preview.take("_pngImage");
+        preview["truncated"] = progress.committed > ids.size();
+        auto withImage = response;
+        withImage["preview"] = preview;
+        withImage["_pngImage"] = image;
+        const auto reply = toolReply(pendingId, withImage, progress.fullText);
+        if (image.isString() && QJsonDocument(reply).toJson(QJsonDocument::Compact).size() < ResponseLimit) {
+            response = std::move(withImage);
+            return;
+        }
+    } catch (...) {
+        // The edits and undo history are independent of the preview renderer.
+    }
+    response["previewError"] = toolError("preview_unavailable", "Use nova.asset.preview_image for a smaller group.")["error"];
+}
+
 void Service::publishBulk(quint64 sequence, const std::shared_ptr<Workflow> &progress,
                           const std::shared_ptr<Snapshot> &scope, const QJsonArray &operations) {
     if (socket && socket->canReadLine())
@@ -435,6 +661,17 @@ void Service::publishBulk(quint64 sequence, const std::shared_ptr<Workflow> &pro
             progress->stopReason = toolError("operation_canceled", "The bulk edit exceeded its 30-second deadline.");
         return pendingEdit && sequence == editSequence && progress->stopReason.isEmpty();
     };
+    if (!progress->lookup.remaining.isEmpty() && canContinue()) {
+        if (!progress->lookup.advance(*scope)) {
+            QTimer::singleShot(0, this, [this, sequence, progress, scope, operations] {
+                publishBulk(sequence, progress, scope, operations);
+            });
+            return;
+        }
+        for (auto &stage : review.stages)
+            if (stage.path.isEmpty())
+                stage.path = scope->resolvedTargets.value(stage.assetId);
+    }
     const auto index = progress->results.size();
     const auto target = progress->bulkTargets.at(index).toObject();
     const auto asset = target["assetId"].toString();
@@ -529,7 +766,9 @@ void Service::publishBulk(quint64 sequence, const std::shared_ptr<Workflow> &pro
         } else {
             stopReview(progress->stopReason["error"].toObject()["code"].toString());
         }
-        const auto response = workflowResult(complete ? "complete" : "stopped", complete ? QJsonObject{} : progress->stopReason);
+        auto response = workflowResult(complete ? "complete" : "stopped", complete ? QJsonObject{} : progress->stopReason);
+        if (complete && progress->returnPreview)
+            appendBulkPreview(*scope, *progress, response);
         workflow.reset();
         send(toolReply(pendingId, response, progress->fullText));
     }
@@ -690,6 +929,12 @@ void Service::dispatch(const Request &request) {
     data.projectId = projectId;
     data.generation = generation;
     data.relationships = relationships;
+    if (request.tool == "nova.project.info")
+        for (const auto &item : request.arguments["textures"].toArray()) {
+            const auto path = projectTexturePath(item.toString());
+            if (!path.isEmpty())
+                data.textureTargets.insert(assetIdentifier(data, path));
+        }
     if (request.tool == "nova.texture.read" || request.tool == "nova.texture.analyze") {
         if (request.arguments.contains("assetId"))
             data.textureTargets.insert(request.arguments["assetId"].toString());
@@ -722,17 +967,8 @@ void Service::dispatch(const Request &request) {
                     return;
                 pendingEdit = false;
                 const auto replyGeneration = generation;
-                if ((mutation || plan) && !review.id.isEmpty()) {
-                    const auto error = result["error"].toObject()["code"].toString();
-                    if (!error.isEmpty())
-                        stopReview(error, error != "operation_canceled" && error != "stale_project");
-                    else if (plan)
-                        review.state = "Ready";
-                    else {
-                        updateReviewStage(0, "Committed", result);
-                        review.state = "Completed";
-                    }
-                }
+                if ((mutation || plan) && !review.id.isEmpty())
+                    finishReview(result);
                 if (mutation && request.tool.startsWith("nova.drafts.save")) {
                     const auto error = result.value("error").toObject()["code"].toString();
                     const auto details = result.value("error").toObject()["details"].toObject();
@@ -753,6 +989,8 @@ void Service::dispatch(const Request &request) {
                     if (error.isEmpty() && result["changed"].toBool()) {
                         validationFindings.clear();
                         lastValidation = "Edited document has not been validated.";
+                        if (request.tool == "nova.texture.create_png")
+                            emit pngCreated(result["path"].toString(), result["documentId"].toString());
                     }
                 }
                 if (mutation || plan)
@@ -792,6 +1030,21 @@ void Service::dispatch(const Request &request) {
                     const auto progress = std::make_shared<Workflow>();
                     progress->fullText = request.arguments["verbosity"] == "full";
                     progress->bulkTargets = request.arguments["targets"].toArray();
+                    progress->returnPreview = request.arguments["returnPreview"].toBool();
+                    for (auto &stage : review.stages) {
+                        const auto &id = stage.assetId;
+                        if (!stage.path.isEmpty())
+                            continue;
+                        // A prepared task or project lookup supplied the handles. Recheck against this
+                        // snapshot, then leave file containment and revision checks to the editor.
+                        const auto path = taskTargets.value(id);
+                        if (!path.isEmpty() && current.index.records.contains(path) && logicalAsset(path) &&
+                            assetIdentifier(current, path) == id) {
+                            current.resolvedTargets.insert(id, path);
+                            stage.path = path;
+                        } else
+                            progress->lookup.remaining.insert(id);
+                    }
                     progress->total = int(progress->bulkTargets.size());
                     progress->progressToken = request.progressToken;
                     progress->elapsed.start();
@@ -884,9 +1137,7 @@ void Service::dispatch(const Request &request) {
                         const auto result = commit();
                         if (mutation && (!pendingEdit || sequence != editSequence) &&
                             !reviewId.isEmpty() && review.id == reviewId && !result.contains("error")) {
-                            updateReviewStage(0, "Committed", result);
-                            review.state = "Completed";
-                            review.error.clear();
+                            finishReview(result);
                             emit changed();
                         }
                         finish(result);
@@ -918,6 +1169,11 @@ void Service::dispatch(const Request &request) {
                 result = active->result();
             } catch (...) {
                 result = toolError("internal_failure", "Nova could not complete the operation.");
+            }
+            if (request.tool == "nova.project.info" && result.contains("targets")) {
+                taskTargets.clear();
+                for (const QJsonValue row : result["textures"].toArray())
+                    taskTargets.insert(row["assetId"].toString(), row["path"].toString());
             }
             if (prepare) {
                 beginReview(request);

@@ -61,7 +61,7 @@ class ModelPanel : public QWidget {
     bool targetsKnown = false;
     TargetCatalog targetLists;
     const TargetCatalog &targetCatalog();
-    void showFallback(const QString &notice, const QString &details);
+    void showFallback(const QString &notice, const QString &details, const QString &compact = {});
     void overlay();
     void configureResources();
     void loadResources();

@@ -8,6 +8,7 @@
 #include <QAbstractSlider>
 #include <QComboBox>
 #include <QLineEdit>
+#include <QShortcut>
 #include <QListWidget>
 #include <QAbstractSpinBox>
 #include <QSpinBox>
@@ -104,8 +105,22 @@ class PathField final : public QLineEdit {
         display.replace('\\', '/');
         const auto parts = display.split('/', Qt::SkipEmptyParts);
         if (parts.size() > 2) {
-            const auto prefix = display.startsWith("//") ? "//" + parts.first() : parts.first();
-            display = prefix + "/…/" + parts.last();
+            // Keep the drive or share and as many complete trailing folders as fit.
+            // Pack-relative paths often differ only in the folder above the filename.
+            const int roots = display.startsWith("//") ? 2 : 1;
+            const QString prefix = roots == 2 ? "//" + parts[0] + '/' + parts[1]
+                                   : display.startsWith('/') ? '/' + parts[0] : parts[0];
+            if (parts.size() > roots + 1) {
+                auto tail = parts.last();
+                const auto head = prefix + "/…/";
+                for (int i = int(parts.size()) - 2; i > roots; --i) {
+                    const auto next = parts[i] + '/' + tail;
+                    if (fontMetrics().horizontalAdvance(head + next) > area.width())
+                        break;
+                    tail = next;
+                }
+                display = head + tail;
+            }
         }
         QPainter p(this);
         style()->drawPrimitive(QStyle::PE_PanelLineEdit, &option, &p, this);
@@ -115,10 +130,43 @@ class PathField final : public QLineEdit {
     }
 };
 }
+QBrush checkerBrush(int square) {
+    const auto &theme = current();
+    QImage tile(2, 2, QImage::Format_RGB32);
+    tile.fill(theme.checkerLight);
+    tile.setPixel(0, 0, theme.checkerDark.rgb());
+    tile.setPixel(1, 1, theme.checkerDark.rgb());
+    QBrush checker(tile);
+    checker.setTransform(QTransform::fromScale(square, square));
+    return checker;
+}
 QLineEdit *pathField(const QString &text, QWidget *parent) {
     auto field = new PathField(text, parent);
     field->setToolTip(text);
     QObject::connect(field, &QLineEdit::textChanged, field, [field](const QString &value) { field->setToolTip(value); });
+    return field;
+}
+QLineEdit *filterField(QWidget *dialog, const QString &name, const QString &label, const QString &placeholder) {
+    auto field = new QLineEdit(dialog);
+    field->setObjectName(name);
+    field->setAccessibleName(label);
+    field->setPlaceholderText(placeholder);
+    field->setClearButtonEnabled(true);
+    field->addAction(lineIcon("search"), QLineEdit::LeadingPosition)->setProperty("novaIcon", "search");
+    auto find = new QShortcut(QKeySequence::Find, dialog);
+    QObject::connect(find, &QShortcut::activated, field, [field] {
+        field->setFocus();
+        field->selectAll();
+    });
+    auto clear = new QShortcut(QKeySequence(Qt::Key_Escape), dialog);
+    clear->setEnabled(false);
+    QObject::connect(field, &QLineEdit::textChanged, clear, [clear](const QString &text) {
+        clear->setEnabled(!text.isEmpty());
+    });
+    QObject::connect(clear, &QShortcut::activated, field, [field] {
+        field->clear();
+        field->setFocus();
+    });
     return field;
 }
 namespace {
@@ -806,6 +854,7 @@ class NovaStyle : public QProxyStyle {
         switch (pixmap) {
         case SP_TitleBarCloseButton:
         case SP_DockWidgetCloseButton:
+        case SP_LineEditClearButton:
             return themedIcon(QStringLiteral("close"), Ink::Icon);
         case SP_TitleBarNormalButton:
             return themedIcon(QStringLiteral("undock"), Ink::Icon);

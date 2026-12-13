@@ -16,6 +16,7 @@ struct RelationshipCache {
     QHash<QString, QString> identifiers;
 };
 QJsonObject summarizeAnimation(const AnimationState &state);
+QJsonObject textureEditContext(const Document &doc);
 // An open document whose content differs from the pack (nova.pack.validate, nova.asset.relationships).
 struct DraftInfo {
     QString type, revision; // revision: this connection's token
@@ -40,6 +41,8 @@ struct Snapshot {
     Index index;
     std::shared_ptr<RelationshipCache> relationships;
     QMap<QString, QString> revisions, openAssetPaths;
+    // Only IDs requested in this snapshot. An empty value records an unknown ID.
+    QHash<QString, QString> resolvedTargets;
     QMap<QString, std::shared_ptr<const Document>> animationDocuments;
     QSet<QString> textureTargets;
     QMap<QString, std::shared_ptr<const Document>> textureDocuments;
@@ -57,7 +60,17 @@ struct Snapshot {
     QString baselineVersion, baselineIdentity;   // the project's vanilla baseline binding, if any
 };
 QString assetIdentifier(const Snapshot &, const QString &path);
+// Exact pack texture reference, either namespace:path or assets/.../textures/...png.
+QString projectTexturePath(const QString &reference);
+// A bounded PNG or text attachment using the same pixel formats as nova.texture.read.
+QJsonObject textureReference(const QImage &image, bool acceptsImages);
 QString resolveAssetPath(const Snapshot &, const QString &assetId, const std::atomic_bool *cancel = nullptr);
+// A bulk edit can yield between slices of one pass over the pack's files.
+struct TargetLookup {
+    QSet<QString> remaining;
+    qsizetype next = 0;
+    bool advance(Snapshot &snapshot);
+};
 QJsonObject inspect(const Snapshot &, const QString &tool, const QJsonObject &arguments,
                     const std::shared_ptr<std::atomic_bool> &cancel);
 }

@@ -7,11 +7,13 @@
 #include "vanilla/cache.h"
 #include "vanilla_access.h"
 #include <QBuffer>
+#include <QElapsedTimer>
 #include "protocol.h"
 #include "validation.h"
 #include "minecraft_animation.h"
 #include "project.h"
 #include "texture_edit.h"
+#include "imageops.h"
 #include <QFileInfo>
 #include <QImageReader>
 #include <QJsonDocument>
@@ -21,11 +23,25 @@
 #include <array>
 
 namespace nova::mcp {
+QString projectTexturePath(const QString &reference) {
+    if (reference.contains(':'))
+        return creationAssetPath(reference.section(':', 0, 0), reference.section(':', 1), false);
+    if (!reference.startsWith("assets/") || reference.section('/', 2, 2) != "textures" || !reference.endsWith(".png"))
+        return {};
+    const auto path = creationAssetPath(reference.section('/', 1, 1), reference.section('/', 3).chopped(4), false);
+    return path == reference ? path : QString{};
+}
 QString assetIdentifier(const Snapshot &s, const QString &path) {
     return QString::fromLatin1(QMessageAuthenticationCode::hash(
         path.toUtf8(), s.idKey, QCryptographicHash::Sha256).toHex());
 }
 QString resolveAssetPath(const Snapshot &s, const QString &assetId, const std::atomic_bool *cancel) {
+    if (cancel && cancel->load())
+        return {};
+    if (const auto it = s.resolvedTargets.constFind(assetId); it != s.resolvedTargets.cend())
+        return it.value();
+    if (const auto it = s.openAssetPaths.constFind(assetId); it != s.openAssetPaths.cend() && logicalAsset(it.value()))
+        return it.value();
     for (const auto &path : s.index.files) {
         if (cancel && cancel->load())
             break;
@@ -33,6 +49,25 @@ QString resolveAssetPath(const Snapshot &s, const QString &assetId, const std::a
             return path;
     }
     return {};
+}
+bool TargetLookup::advance(Snapshot &snapshot) {
+    const auto &files = std::as_const(snapshot.index.files);
+    QElapsedTimer slice;
+    slice.start();
+    while (!remaining.isEmpty() && next < files.size()) {
+        const auto &path = files.at(next++);
+        const auto id = assetIdentifier(snapshot, path);
+        if (remaining.contains(id) && logicalAsset(path)) {
+            snapshot.resolvedTargets.insert(id, path);
+            remaining.remove(id);
+        }
+        if (next % 128 == 0 && slice.elapsed() >= 4)
+            return false;
+    }
+    for (const auto &id : std::as_const(remaining))
+        snapshot.resolvedTargets.insert(id, {});
+    remaining.clear();
+    return true;
 }
 namespace {
 constexpr int AssetLimit = 60000;
@@ -81,6 +116,22 @@ QJsonObject decodeTexture(QIODevice *file, QImage &image) {
         image = reader.read();
     return image.isNull() ? toolError("texture_unavailable", "Could not decode the texture PNG.") : QJsonObject{};
 }
+// Only copy pixels. Embedded metadata and layer names are never part of a reference.
+QString referencePng(const QImage &image) {
+    if (image.isNull() || image.width() > texture::MaxSide || image.height() > texture::MaxSide)
+        return {};
+    const auto input = image.convertToFormat(QImage::Format_RGBA8888);
+    QImage pixels(input.size(), QImage::Format_RGBA8888);
+    if (input.isNull() || pixels.isNull())
+        return {};
+    for (int row = 0; row < input.height(); ++row)
+        std::copy_n(input.constScanLine(row), input.width() * 4, pixels.scanLine(row));
+    QBuffer png;
+    if (!png.open(QIODevice::WriteOnly) || !pixels.save(&png, "PNG") || png.size() > 46080)
+        return {};
+    return QString::fromLatin1(png.data().toBase64());
+}
+QJsonObject encodePixels(QImage image, const QRect &rect, const std::atomic_bool &cancel, bool png = false);
 QJsonObject texturePixels(const Snapshot &s, Scope &scope, const QString &path, const QJsonObject &args,
                          const std::atomic_bool &cancel) {
     const auto id = args["assetId"].toString();
@@ -173,6 +224,18 @@ QJsonObject texturePixels(const Snapshot &s, Scope &scope, const QString &path, 
         return readArgument("region", "the rectangle must fit inside the selected image.");
     if (rect.width() > texture::MaxSide || rect.height() > texture::MaxSide)
         return toolError("texture_too_large", "Select a region no larger than 256 by 256 pixels.");
+    auto result = encodePixels(image, rect, cancel, args["encoding"] == "png");
+    if (!result.contains("error")) {
+        result["assetId"] = id;
+        result["path"] = sourcePath;
+        result["source"] = vanilla ? "vanilla" : doc ? "live" : "disk";
+        result["revision"] = doc ? QJsonValue(s.revisions.value(path)) : QJsonValue();
+        result["layer"] = layerId.isEmpty() ? QJsonValue() : QJsonValue(layerId);
+        result["frame"] = frame < 0 ? QJsonValue() : QJsonValue(frame);
+    }
+    return result;
+}
+QJsonObject encodePixels(QImage image, const QRect &rect, const std::atomic_bool &cancel, bool png) {
     image = image.copy(rect).convertToFormat(QImage::Format_ARGB32);
     if (image.isNull())
         return toolError("texture_unavailable", "Could not allocate the selected region.");
@@ -186,8 +249,8 @@ QJsonObject texturePixels(const Snapshot &s, Scope &scope, const QString &path, 
     }
     const bool indexed = counts.size() <= texture::MaxPalette;
     // Eight ASCII digits per pixel, duplicated by toolReply, with room for metadata and JSON framing.
-    if (!indexed && qint64(image.width()) * image.height() > 27000)
-        return toolError("texture_too_large", "Exact hex rows exceed the response budget. Read a smaller region.",
+    if (!png && !indexed && qint64(image.width()) * image.height() > 27000)
+        return toolError("texture_too_large", "Exact hex rows exceed the response budget. Use PNG encoding or read a smaller region.",
                          {{"colorCount", qint64(counts.size())}, {"maxRegionPixels", 27000}});
     auto hex = [](QRgb color, bool alpha) {
         const auto rgb = color & 0xffffffu;
@@ -206,10 +269,19 @@ QJsonObject texturePixels(const Snapshot &s, Scope &scope, const QString &path, 
         const auto color = *it;
         const auto value = '#' + hex(color, qAlpha(color) != 255);
         summary.append(QJsonObject{{"color", value}, {"luma", ops::luma(color)}, {"pixels", counts.value(color)}});
-        if (indexed) {
+        if (indexed && !png) {
             indices.insert(color, QLatin1Char(texture::Alphabet[palette.size()]));
             palette.append(value);
         }
+    }
+    if (png) {
+        const auto encoded = referencePng(image);
+        if (encoded.isEmpty())
+            return toolError("texture_too_large", "The PNG exceeds 45 KiB. Read a smaller region.");
+        return {{"encoding", "png"}, {"colorCount", qint64(counts.size())}, {"paletteSummary", summary},
+                {"paletteSummaryTruncated", !indexed},
+                {"pixels", QJsonObject{{"x", rect.x()}, {"y", rect.y()}, {"width", rect.width()},
+                                       {"height", rect.height()}, {"pngBase64", encoded}}}};
     }
     for (int y = 0; y < image.height(); ++y) {
         if (cancel.load())
@@ -229,10 +301,7 @@ QJsonObject texturePixels(const Snapshot &s, Scope &scope, const QString &path, 
                        {"rows", rows}};
     if (indexed)
         pixels["palette"] = palette;
-    return {{"assetId", id}, {"path", sourcePath}, {"source", vanilla ? "vanilla" : doc ? "live" : "disk"},
-            {"revision", doc ? QJsonValue(s.revisions.value(path)) : QJsonValue()},
-            {"layer", layerId.isEmpty() ? QJsonValue() : QJsonValue(layerId)},
-            {"frame", frame < 0 ? QJsonValue() : QJsonValue(frame)}, {"encoding", indexed ? "indexed" : "hex"},
+    return {{"encoding", indexed ? "indexed" : "hex"},
             {"colorCount", qint64(counts.size())}, {"paletteSummary", summary},
             {"paletteSummaryTruncated", !indexed}, {"pixels", pixels}};
 }
@@ -860,6 +929,29 @@ QJsonObject context(const Snapshot &s, Scope &scope, const QJsonObject &args,
 
 QJsonObject summarizeAnimation(const AnimationState &state) { return animation(state); }
 
+QJsonObject textureEditContext(const Document &doc) {
+    QJsonValue bounds;
+    if (doc.hasSelection()) {
+        const auto area = ops::maskBounds(doc.selection());
+        if (!area.isEmpty())
+            bounds = QJsonObject{{"x", area.x()}, {"y", area.y()}, {"width", area.width()}, {"height", area.height()}};
+    }
+    return {{"width", doc.image.width()}, {"height", doc.image.height()}, {"animated", doc.animated()},
+            {"activeFrame", doc.activeFrame().toString(QUuid::WithoutBraces)},
+            {"activeLayer", doc.activeLayer().toString(QUuid::WithoutBraces)},
+            {"selection", QJsonObject{{"present", doc.hasSelection()}, {"bounds", bounds}}}};
+}
+
+QJsonObject textureReference(const QImage &image, bool acceptsImages) {
+    if (acceptsImages)
+        if (const auto data = referencePng(image); !data.isEmpty())
+            return {{"pngBase64", data}};
+    if (image.isNull() || image.width() > 64 || image.height() > 64)
+        return {};
+    const auto result = encodePixels(image, image.rect(), std::atomic_bool{false});
+    return result["encoding"] == "indexed" ? result["pixels"].toObject() : QJsonObject{};
+}
+
 QJsonObject inspect(const Snapshot &s, const QString &tool, const QJsonObject &args,
                     const std::shared_ptr<std::atomic_bool> &cancel) {
     if (cancel->load())
@@ -891,13 +983,50 @@ QJsonObject inspect(const Snapshot &s, const QString &tool, const QJsonObject &a
             const auto value = PackFormat::parse(pack[key], maximum);
             return value ? value->json() : QJsonValue();
         };
-        return {{"projectId", s.projectId}, {"generation", s.generation},
+        QJsonObject result{{"projectId", s.projectId}, {"generation", s.generation},
                 {"name", QFileInfo(s.root).fileName()}, {"minecraftVersion", s.version},
                 {"packFormat", format("pack_format", false)}, {"minFormat", format("min_format", false)},
                 {"maxFormat", format("max_format", true)}, {"assetCount", count},
                 {"indexRevision", s.indexRevision},
                 {"namespaces", QJsonArray::fromStringList(names)}, {"validationAvailable", true},
                 {"styleNotes", s.styleNotes}, {"unsavedCount", s.unsavedCount}};
+        const auto requested = args["textures"].toArray();
+        if (!requested.isEmpty()) {
+            QJsonArray textures, targets;
+            QSet<QString> seen;
+            for (const auto &item : requested) {
+                if (cancel->load())
+                    return canceled();
+                const auto path = projectTexturePath(item.toString());
+                if (path.isEmpty() || seen.contains(path))
+                    return toolError("invalid_arguments", "Use each texture once as namespace:path or an assets/ texture path.",
+                                     {{"pointer", QString("/textures/%1").arg(seen.size())}});
+                seen.insert(path);
+                QJsonObject row{{"path", path}};
+                const bool available = s.index.records.contains(path) &&
+                    (s.provisional.contains(path) ? provisionalAvailable(s, scope, path) : bool(scope.open(path)));
+                if (!available || s.busyTextures.contains(path)) {
+                    row["status"] = available ? "busy" : "unavailable";
+                } else {
+                    const auto id = assetIdentifier(s, path);
+                    const auto revision = s.revisions.value(path, "current");
+                    row["status"] = "ready";
+                    row["assetId"] = id;
+                    row["documentOpen"] = s.revisions.contains(path);
+                    if (s.revisions.contains(path)) {
+                        row["revision"] = revision;
+                        row["texture"] = s.textures.value(path);
+                    }
+                    targets.append(QJsonObject{{"assetId", id}, {"expectedRevision", revision}});
+                }
+                textures.append(row);
+            }
+            result["textures"] = textures;
+            // Never silently shorten the selection handed to adjust_bulk.
+            if (targets.size() == requested.size())
+                result["targets"] = targets;
+        }
+        return result;
     }
     if (args["generation"] != s.generation)
         return toolError("stale_project", "The project generation is no longer authorized.");

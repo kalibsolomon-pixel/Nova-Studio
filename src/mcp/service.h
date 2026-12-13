@@ -8,8 +8,16 @@
 #include <QLocalSocket>
 #include <QTimer>
 #include <functional>
+#include <optional>
 
 namespace nova::mcp {
+constexpr int MaxOpenTextureDocuments = 32;
+struct PixelOverlay {
+    QString revision;
+    QUuid layer, frame;
+    QSize size;
+    QJsonObject pixelArguments(const QJsonObject &drawing) const;
+};
 // True only for tools that never change the project or an open document. Everything else,
 // including a tool not listed anywhere, needs editing permission.
 bool readOnlyTool(const QString &tool);
@@ -17,6 +25,7 @@ struct ReviewStage {
     QString path, assetId, state = "Pending", revision;
     QStringList operations;
     bool changed = false;
+    QString outcome, message;
 };
 struct WorkflowReview {
     QString id, project, client, tool, state, error;
@@ -38,8 +47,10 @@ class Service : public QObject {
     WorkflowReview review;
     void beginReview(const Request &request);
     void updateReviewStage(qsizetype index, const QString &state, const QJsonObject &result = {});
+    void finishReview(const QJsonObject &result);
     void stopReview(const QString &code, bool rejected = false);
     std::shared_ptr<RelationshipCache> relationships;
+    QHash<QString, QString> taskTargets;
     bool pendingEdit = false, reviewingEdit = false;
     quint64 editSequence = 0;
     quint64 publishingEdit = 0;
@@ -81,6 +92,8 @@ class Service : public QObject {
         int total = 0;
         QJsonObject stopReason;
         QJsonArray bulkTargets;
+        bool returnPreview = false;
+        TargetLookup lookup;
         QElapsedTimer elapsed;
         int committed = 0;
         bool fullText = false;
@@ -88,6 +101,7 @@ class Service : public QObject {
     };
     std::shared_ptr<Workflow> workflow;
     QJsonObject workflowResult(const QString &status, const QJsonObject &failure = {}) const;
+    void appendBulkPreview(const Snapshot &scope, const Workflow &progress, QJsonObject &response);
     void publishWorkflow(quint64 sequence, const std::shared_ptr<Workflow> &state,
                          const std::shared_ptr<QList<Commit>> &commits);
     void publishBulk(quint64 sequence, const std::shared_ptr<Workflow> &state,
@@ -104,6 +118,11 @@ class Service : public QObject {
     // Changes with every authorize(), so a caller can tell whether the grant it made is still current.
     quint64 grantSerial() const { return serial; }
     bool clientConnected() const { return authenticated; }
+    // Only handles that this client can already obtain through the Nova tools.
+    QJsonObject agentContext(const QString &asset, const QStringList &targets = {});
+    // Explicit user action on a reviewed ACP drawing. Never saves or replaces a file.
+    QString openPixelDraft(quint64 grantSerial, const QString &destination, const QJsonObject &drawing,
+                           const std::optional<PixelOverlay> &overlay = {});
     void setEditHandler(EditHandler handler) { editHandler = std::move(handler); }
     QString permission() const {
         return root.isEmpty() || stale ? "Disabled" : editing ? "Editing allowed" : "Read-only";
@@ -125,6 +144,7 @@ class Service : public QObject {
     QString error() const { return lastError; }
   signals:
     void changed();
+    void pngCreated(const QString &path, const QString &documentId);
     void editPrepared();
     void preparationCheckpoint();
     void requestParsed(const QElapsedTimer &timer);

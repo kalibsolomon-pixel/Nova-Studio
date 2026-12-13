@@ -116,6 +116,7 @@ QIcon lineIcon(const QString &name, const QColor &ink, const QColor &disabledInk
 QIcon lineIcon(const QString &name); // uses current() tokens
 
 // Small helpers that keep labels and icon buttons consistent.
+QBrush checkerBrush(int square);
 QLabel *sectionTitle(const QString &text, QWidget *parent = nullptr);
 QLabel *hint(const QString &text, QWidget *parent = nullptr);
 // Centred empty-state text for panels with nothing to show yet. A Material icon name adds
@@ -135,6 +136,8 @@ void settingsMenu(QToolButton *button, QWidget *content);
 QWidget *sliderField(QSpinBox *value, const QString &label);
 // Full editable path, elided by segment when unfocused, with a full-path tooltip.
 QLineEdit *pathField(const QString &text = {}, QWidget *parent = nullptr);
+// Dialog filter with Ctrl+F to refocus and Esc to clear before closing.
+QLineEdit *filterField(QWidget *dialog, const QString &name, const QString &label, const QString &placeholder);
 // Runs callback on the next event-loop turn after target receives one of types
 // (used to follow canvas zoom without adding signals to the renderer).
 void afterEvents(QObject *target, std::initializer_list<QEvent::Type> types, std::function<void()> callback);

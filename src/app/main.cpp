@@ -74,7 +74,9 @@ int main(int argc, char **argv) {
     if (project.isEmpty()) {
         auto prefs = nova::Settings(arg("--settings")).load();
         auto recent = prefs.reopenLast ? prefs.recentProjects : QStringList{};
-        if (!recent.isEmpty())
+        // A removable drive or moved folder should leave the welcome screen usable.
+        // Keep the entry so it can be located again from Recent packs.
+        if (!recent.isEmpty() && QFileInfo(recent.first()).isDir())
             project = recent.first();
     }
     nova::Window window(project, arg("--telemetry"), started);

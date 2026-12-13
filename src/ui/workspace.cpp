@@ -5,6 +5,8 @@
 // Layout only: nothing here edits documents or changes their data.
 #include "layers.h"
 #include "modelpanel.h"
+#include "search.h"
+#include "shortcutkeys.h"
 #include "theme.h"
 #include "timeline.h"
 #include "window.h"
@@ -12,9 +14,13 @@
 #include "vanilla/cache.h"
 #include <QtConcurrent>
 #include <QtWidgets>
+#include <algorithm>
 
 namespace nova {
 namespace {
+constexpr int ActivityLimit = 200;
+constexpr int ActivityTimeLength = 8; // HH:mm:ss
+constexpr int ActivityMessageStart = ActivityTimeLength + 2;
 struct PresetInfo {
     const char *id, *name, *tip;
 };
@@ -32,6 +38,31 @@ QString presetName(const QString &id) {
     return {};
 }
 QString cleanText(QString text) { return text.remove('&').section('\t', 0, 0).trimmed(); }
+
+class ShortcutDelegate : public QStyledItemDelegate {
+  public:
+    using QStyledItemDelegate::QStyledItemDelegate;
+    QSize sizeHint(const QStyleOptionViewItem &option, const QModelIndex &index) const override {
+        auto size = QStyledItemDelegate::sizeHint(option, index);
+        const auto bindings = index.data(Qt::UserRole).toStringList();
+        if (!bindings.isEmpty())
+            size.setWidth(ui::ShortcutKeys(bindings, option.font).width() + 2 * ui::SpaceL);
+        return size;
+    }
+    void paint(QPainter *p, const QStyleOptionViewItem &option, const QModelIndex &index) const override {
+        const auto bindings = index.data(Qt::UserRole).toStringList();
+        if (bindings.isEmpty()) {
+            QStyledItemDelegate::paint(p, option, index);
+            return;
+        }
+        auto opt = option;
+        initStyleOption(&opt, index);
+        opt.text.clear();
+        opt.widget->style()->drawControl(QStyle::CE_ItemViewItem, &opt, p, opt.widget);
+        const ui::ShortcutKeys keys(bindings, opt.font);
+        keys.draw(p, {qreal(opt.rect.left() + ui::SpaceL), QRectF(opt.rect).center().y()}, ui::current().text);
+    }
+};
 } // namespace
 
 // ------------------------------------------------------------------ inspector
@@ -260,6 +291,11 @@ void Window::buildWorkspaceMenu(QMenu *view) {
             theme->addAction(a);
     view->addSeparator();
     view->addAction(palette);
+    auto switchTab = command("Switch to Open Tab…", "switchOpenTab", {QKeySequence("Ctrl+P")},
+                             "search", [this] { commandPalette(true); });
+    switchTab->setStatusTip("Find an open texture or model by filename or folder");
+    view->addAction(switchTab);
+    view->addAction(command("Activity…", "activityHistoryCommand", {}, "activity", [this] { showActivity(); }));
 }
 void Window::organizeMenus() {
     // Standard creative-application order: document, editing, content, view, help.
@@ -288,6 +324,143 @@ void Window::organizeMenus() {
 }
 
 // ------------------------------------------------------------------ application bar
+class Window::ActivityDialog : public QDialog {
+    QLineEdit *filter;
+    QTreeWidget *list = new QTreeWidget;
+    QPlainTextEdit *detail = new QPlainTextEdit;
+    QLabel *empty = ui::hint({});
+    QPushButton *copy = new QPushButton("Copy message");
+    QPushButton *clear = new QPushButton("Clear activity");
+
+    void selectMessage() {
+        auto item = list->currentItem();
+        copy->setEnabled(item);
+        detail->setVisible(item);
+        if (item)
+            detail->setPlainText(item->data(0, Qt::UserRole).toString().mid(ActivityMessageStart));
+        else
+            detail->clear();
+    }
+    void filterMessages() {
+        const auto terms = filter->text().simplified().split(' ', Qt::SkipEmptyParts);
+        QTreeWidgetItem *first = nullptr;
+        for (int i = 0; i < list->topLevelItemCount(); ++i) {
+            auto item = list->topLevelItem(i);
+            const auto entry = item->data(0, Qt::UserRole).toString();
+            const bool match = std::all_of(terms.begin(), terms.end(), [&](const QString &term) {
+                return entry.contains(term, Qt::CaseInsensitive);
+            });
+            item->setHidden(!match);
+            if (match && !first)
+                first = item;
+        }
+        if (!list->currentItem() || list->currentItem()->isHidden())
+            list->setCurrentItem(first);
+        const bool hasMessages = list->topLevelItemCount() > 0;
+        empty->setText(hasMessages ? "No messages match this search." : "No activity yet.");
+        empty->setVisible(!first);
+        list->setVisible(first);
+        clear->setEnabled(hasMessages);
+    }
+
+  public:
+    explicit ActivityDialog(Window *window) : QDialog(window) {
+        setObjectName("activityDialog");
+        setWindowTitle("Activity · Nova Studio");
+        setAttribute(Qt::WA_DeleteOnClose);
+        auto layout = new QVBoxLayout(this);
+        filter = ui::filterField(this, "activityFilter", "Filter activity", "Filter by message, filename or time…");
+        layout->addWidget(filter);
+        list->setObjectName("activityList");
+        list->setAccessibleName("Recent status messages");
+        list->setHeaderLabels({"Time", "Message"});
+        list->setRootIsDecorated(false);
+        list->setUniformRowHeights(true);
+        list->setColumnWidth(0, list->fontMetrics().horizontalAdvance("00:00:00") + 2 * ui::SpaceXL);
+        layout->addWidget(list, 1);
+        empty->setAlignment(Qt::AlignCenter);
+        layout->addWidget(empty, 1);
+        detail->setObjectName("activityDetail");
+        detail->setAccessibleName("Full message");
+        detail->setReadOnly(true);
+        detail->setFixedHeight(5 * detail->fontMetrics().lineSpacing() + ui::SpaceL);
+        layout->addWidget(detail);
+        auto buttons = new QDialogButtonBox(QDialogButtonBox::Close);
+        buttons->button(QDialogButtonBox::Close)->setAutoDefault(false);
+        buttons->addButton(clear, QDialogButtonBox::ResetRole);
+        buttons->addButton(copy, QDialogButtonBox::ActionRole);
+        copy->setObjectName("copyActivityMessage");
+        clear->setObjectName("clearActivity");
+        clear->setAutoDefault(false);
+        copy->setAutoDefault(false);
+        layout->addWidget(buttons);
+        connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::close);
+        connect(clear, &QPushButton::clicked, window, &Window::clearActivity);
+        connect(copy, &QPushButton::clicked, this, [this] {
+            QApplication::clipboard()->setText(detail->toPlainText());
+        });
+        auto copyMessage = new QShortcut(QKeySequence::Copy, list);
+        copyMessage->setContext(Qt::WidgetShortcut);
+        connect(copyMessage, &QShortcut::activated, copy, &QPushButton::click);
+        connect(filter, &QLineEdit::textChanged, this, [this] { filterMessages(); });
+        connect(filter, &QLineEdit::returnPressed, this, [this] {
+            if (list->currentItem())
+                list->setFocus();
+        });
+        connect(list, &QTreeWidget::currentItemChanged, this, [this] { selectMessage(); });
+        resize(640, 440);
+        for (const auto &entry : window->activity)
+            list->addTopLevelItem(messageItem(entry));
+        filterMessages();
+        selectMessage();
+    }
+    static QTreeWidgetItem *messageItem(const QString &entry) {
+        auto item = new QTreeWidgetItem({entry.left(ActivityTimeLength), entry.mid(ActivityMessageStart).simplified()});
+        item->setData(0, Qt::UserRole, entry);
+        return item;
+    }
+    void prepend(const QString &entry) {
+        list->insertTopLevelItem(0, messageItem(entry));
+        if (list->topLevelItemCount() > ActivityLimit)
+            delete list->takeTopLevelItem(ActivityLimit);
+        filterMessages();
+    }
+    void reveal(const QString &entry) {
+        filter->clear();
+        for (int i = 0; i < list->topLevelItemCount(); ++i)
+            if (auto item = list->topLevelItem(i); item->data(0, Qt::UserRole).toString() == entry) {
+                list->setCurrentItem(item);
+                list->scrollToItem(item);
+                break;
+            }
+    }
+    void reset() {
+        list->clear();
+        filter->clear();
+        filterMessages();
+    }
+};
+
+void Window::showActivity(const QString &entry) {
+    if (!activityDialog)
+        activityDialog = new ActivityDialog(this);
+    if (!entry.isEmpty())
+        activityDialog->reveal(entry);
+    unseenActivity = 0;
+    activityButton->setText({});
+    activityDialog->show();
+    activityDialog->raise();
+    activityDialog->activateWindow();
+}
+
+void Window::clearActivity() {
+    activity.clear();
+    unseenActivity = 0;
+    activityButton->setText({});
+    if (activityDialog)
+        activityDialog->reset();
+}
+
 void Window::buildAppBar() {
     appBar->setToolButtonStyle(Qt::ToolButtonIconOnly);
     appBar->addSeparator();
@@ -343,11 +516,15 @@ void Window::buildAppBar() {
         activityMenu->clear();
         if (activity.isEmpty())
             activityMenu->addAction("No messages yet")->setEnabled(false);
-        for (const auto &entry : activity.mid(0, 40))
-            activityMenu->addAction(entry)->setEnabled(false);
+        for (const auto &entry : activity.mid(0, 6)) {
+            auto title = activityMenu->fontMetrics().elidedText(entry.simplified(), Qt::ElideMiddle, 440);
+            activityMenu->addAction(title.replace("&", "&&"), this, [this, entry] { showActivity(entry); });
+        }
         activityMenu->addSeparator();
-        activityMenu->addAction("Copy All", this, [this] { QApplication::clipboard()->setText(activity.join('\n')); });
-        activityMenu->addAction("Clear", this, [this] { activity.clear(); });
+        activityMenu->addAction("View All Activity…", this, [this] { showActivity(); });
+        activityMenu->addAction("Copy All", this, [this] { QApplication::clipboard()->setText(activity.join('\n')); })
+            ->setEnabled(!activity.isEmpty());
+        activityMenu->addAction("Clear", this, &Window::clearActivity)->setEnabled(!activity.isEmpty());
         unseenActivity = 0;
         activityButton->setText({});
     });
@@ -358,11 +535,16 @@ void Window::recordActivity(const QString &message) {
     if (message.trimmed().isEmpty())
         return;
     const auto entry = QTime::currentTime().toString("HH:mm:ss") + "  " + message;
-    if (!activity.isEmpty() && activity.first().mid(10) == entry.mid(10))
+    if (!activity.isEmpty() && activity.first().mid(ActivityMessageStart) == message)
         return;
     activity.prepend(entry);
-    while (activity.size() > 200)
+    while (activity.size() > ActivityLimit)
         activity.removeLast();
+    if (activityDialog) {
+        activityDialog->prepend(entry);
+        if (activityDialog->isActiveWindow())
+            return;
+    }
     ++unseenActivity;
     if (activityButton)
         activityButton->setText(QString::number(std::min(unseenActivity, 99)));
@@ -569,16 +751,31 @@ void Window::preferencesDialog(const QString &focus) {
     dialog.setObjectName("preferencesDialog");
     dialog.setWindowTitle("Preferences");
     auto v = new QVBoxLayout(&dialog);
-    v->setSpacing(ui::SpaceL);
-    auto form = [&](const QString &title) {
-        v->addWidget(ui::sectionTitle(title));
+    v->setSpacing(ui::SpaceXL);
+    auto pages = new QTabWidget;
+    pages->setObjectName("preferencePages");
+    pages->setDocumentMode(true);
+    v->addWidget(pages, 1);
+    const auto page = [pages](const QString &name) {
+        auto body = new QWidget;
+        auto layout = new QVBoxLayout(body);
+        layout->setContentsMargins(ui::SpaceL, ui::Space2XL, ui::SpaceL, ui::SpaceL);
+        layout->setSpacing(ui::SpaceL);
+        pages->addTab(body, name);
+        return layout;
+    };
+    auto general = page("General");
+    auto editor = page("Editing");
+    auto storage = page("Vanilla textures");
+    auto form = [](QVBoxLayout *layout, const QString &title) {
+        layout->addWidget(ui::sectionTitle(title));
         auto f = new QFormLayout;
         f->setHorizontalSpacing(ui::SpaceXL);
         f->setContentsMargins(ui::SpaceL, 0, 0, 0);
-        v->addLayout(f);
+        layout->addLayout(f);
         return f;
     };
-    auto appearance = form("Appearance");
+    auto appearance = form(general, "Appearance");
     auto theme = new QComboBox;
     theme->setObjectName("preferenceTheme");
     theme->addItems({"Dark", "Light"});
@@ -586,15 +783,34 @@ void Window::preferencesDialog(const QString &focus) {
     appearance->addRow("Theme", theme);
     auto accent = new QComboBox;
     accent->setObjectName("preferenceAccent");
-    accent->addItem("Violet", "violet");
-    accent->addItem("Blue", "blue");
+    for (const auto &name : {QString("Violet"), QString("Blue")}) {
+        QPixmap swatch(32, 32);
+        swatch.setDevicePixelRatio(2);
+        swatch.fill(Qt::transparent);
+        QPainter painter(&swatch);
+        painter.setRenderHint(QPainter::Antialiasing);
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(ui::tokens(true, name.toLower()).accent);
+        painter.drawEllipse(QRectF(1, 1, 14, 14));
+        painter.end();
+        accent->addItem(QIcon(swatch), name, name.toLower());
+    }
     accent->setCurrentIndex(preferences.accent == "blue" ? 1 : 0);
-    appearance->addRow("Accent", accent);
+    appearance->addRow("Accent colour", accent);
+    // Preview only the palette. The window's saved choices stay untouched until Apply.
+    const auto preview = [this, theme, accent] {
+        ui::apply(ui::tokens(theme->currentIndex() == 0, accent->currentData().toString()));
+        refreshThemeIcons();
+    };
+    connect(theme, &QComboBox::currentIndexChanged, &dialog, preview);
+    connect(accent, &QComboBox::currentIndexChanged, &dialog, preview);
+    general->addWidget(ui::hint("Preview colours here. Cancel restores your previous appearance."));
+    general->addSpacing(ui::SpaceL);
+    auto editing = form(editor, "Canvas and Inspector");
     auto tips = new QCheckBox("Show usage tips in the Inspector");
     tips->setObjectName("preferenceTips");
     tips->setChecked(preferences.showTips);
-    appearance->addRow(tips);
-    auto editing = form("Editing");
+    editing->addRow(tips);
     auto gridCheck = new QCheckBox("Show the pixel grid at high zoom");
     gridCheck->setObjectName("preferencePixelGrid");
     gridCheck->setChecked(preferences.pixelGrid);
@@ -606,7 +822,9 @@ void Window::preferencesDialog(const QString &focus) {
     history->setValue(preferences.historyMiB);
     history->setToolTip("Undo memory per open document. Applies to open documents immediately.");
     editing->addRow("Undo history per document", history);
-    auto startup = form("Startup");
+    editor->addWidget(ui::hint("Lowering the undo limit can remove older steps from open documents."));
+    editor->addSpacing(ui::SpaceL);
+    auto startup = form(general, "Startup");
     auto reopen = new QCheckBox("Reopen the last project and its documents");
     reopen->setObjectName("preferenceReopen");
     reopen->setChecked(preferences.reopenLast);
@@ -617,42 +835,80 @@ void Window::preferencesDialog(const QString &focus) {
                         "until you choose to.");
     updates->setChecked(preferences.checkUpdates);
     startup->addRow(updates);
-    auto workspace = form("Workspace");
-    auto reset = new QPushButton("Reset Workspace");
+    general->addStretch();
+    auto workspace = form(editor, "Workspace");
+    auto reset = new QCheckBox("Reset all saved panel layouts on Apply");
     reset->setObjectName("preferenceResetWorkspace");
-    reset->setToolTip("Restore the Essentials arrangement now (documents are not affected)");
-    connect(reset, &QPushButton::clicked, this, &Window::resetWorkspace);
-    workspace->addRow("Panels", reset);
-    auto textures = form("Vanilla textures");
-    auto cacheLocation = new QLineEdit(QDir::toNativeSeparators(vanilla::BaselineCache::defaultRoot()));
+    workspace->addRow(reset);
+    editor->addWidget(ui::hint("Reset switches to Essentials and restores the default layout for each workspace. "
+                               "Your documents stay open."));
+    editor->addStretch();
+    storage->addWidget(ui::sectionTitle("Texture cache"));
+    storage->addWidget(ui::hint("Packs share one local copy of each downloaded vanilla texture. "
+                                "These copies stay outside your packs and exports."));
+    storage->addSpacing(ui::SpaceL);
+    auto location = new QHBoxLayout;
+    auto cacheLocation = ui::pathField(QDir::toNativeSeparators(vanilla::BaselineCache::defaultRoot()));
     cacheLocation->setObjectName("preferenceBaselineLocation");
     cacheLocation->setReadOnly(true);
-    cacheLocation->setToolTip("Shared per-user cache of vanilla textures downloaded for baseline projects");
-    textures->addRow("Cache location", cacheLocation);
+    cacheLocation->setAccessibleName("Cache location");
+    location->addWidget(cacheLocation, 1);
+    auto copy = new QPushButton("Copy path");
+    copy->setObjectName("preferenceCopyCachePath");
+    copy->setAutoDefault(false);
+    connect(copy, &QPushButton::clicked, cacheLocation, [cacheLocation] {
+        QApplication::clipboard()->setText(cacheLocation->text());
+        cacheLocation->setFocus();
+        cacheLocation->selectAll();
+    });
+    location->addWidget(copy);
+    storage->addLayout(location);
     auto cacheSize = new QLabel("Calculating…");
     cacheSize->setObjectName("preferenceBaselineSize");
-    textures->addRow("Cache size", cacheSize);
+    storage->addWidget(cacheSize);
     auto sizeWatcher = new QFutureWatcher<qint64>(&dialog);
     connect(sizeWatcher, &QFutureWatcherBase::finished, &dialog, [sizeWatcher, cacheSize] {
-        cacheSize->setText(QString("%1 MB").arg(sizeWatcher->result() / 1048576.0, 0, 'f', 1));
+        cacheSize->setText(QString("%1 on disk").arg(QLocale().formattedDataSize(sizeWatcher->result())));
     });
-    sizeWatcher->setFuture(QtConcurrent::run([] { return vanilla::BaselineCache().totalBytes(); }));
-    auto manageCache = new QPushButton("Manage…");
+    auto measure = [sizeWatcher, cacheSize] {
+        cacheSize->setText("Calculating cache size…");
+        sizeWatcher->setFuture(QtConcurrent::run([] { return vanilla::BaselineCache().totalBytes(); }));
+    };
+    connect(pages, &QTabWidget::currentChanged, &dialog, [pages, storage, measure] {
+        if (pages->currentWidget() == storage->parentWidget())
+            measure();
+    });
+    storage->addSpacing(ui::SpaceL);
+    auto manageCache = new QPushButton("Manage cached textures…");
     manageCache->setObjectName("preferenceBaselineManage");
+    manageCache->setAutoDefault(false);
     manageCache->setToolTip("Review, verify or remove cached vanilla textures");
-    connect(manageCache, &QPushButton::clicked, this, [this] { manageBaselines(); });
-    textures->addRow("Cached baselines", manageCache);
-    v->addStretch();
+    connect(manageCache, &QPushButton::clicked, &dialog, [this, measure] {
+        manageBaselines();
+        measure();
+    });
+    storage->addWidget(manageCache, 0, Qt::AlignLeft);
+    storage->addWidget(ui::hint("Verify downloads or remove versions you no longer use. "
+                                "Cache changes take effect immediately."));
+    storage->addStretch();
     auto buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    buttons->button(QDialogButtonBox::Ok)->setText("Apply");
+    ui::setPrimary(buttons->button(QDialogButtonBox::Ok));
     connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
     connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
     v->addWidget(buttons);
-    dialog.resize(440, dialog.sizeHint().height());
+    dialog.resize(480, dialog.sizeHint().height());
     // Opened from Search: put keyboard focus on the setting that was found.
-    if (auto target = focus.isEmpty() ? nullptr : dialog.findChild<QWidget *>(focus))
+    if (auto target = focus.isEmpty() ? nullptr : dialog.findChild<QWidget *>(focus)) {
+        for (int i = 0; i < pages->count(); ++i)
+            if (pages->widget(i)->isAncestorOf(target))
+                pages->setCurrentIndex(i);
         QTimer::singleShot(0, target, [target] { target->setFocus(Qt::OtherFocusReason); });
-    if (dialog.exec() != QDialog::Accepted)
+    }
+    if (dialog.exec() != QDialog::Accepted) {
+        applyTheme();
         return;
+    }
     preferences.reopenLast = reopen->isChecked();
     preferences.checkUpdates = updates->isChecked();
     preferences.showTips = tips->isChecked();
@@ -672,6 +928,8 @@ void Window::preferencesDialog(const QString &focus) {
     dark = theme->currentIndex() == 0;
     themeAction->setChecked(dark);
     applyTheme();
+    if (reset->isChecked())
+        resetWorkspace();
     updateInspector();
     statusBar()->showMessage("Preferences applied", 3000);
 }
@@ -681,6 +939,9 @@ void Window::shortcutsDialog() {
     if (auto open = findChild<QDialog *>("keyboardShortcutsDialog")) {
         open->raise();
         open->activateWindow();
+        auto filter = open->findChild<QLineEdit *>("shortcutFilter");
+        filter->setFocus();
+        filter->selectAll();
         return;
     }
     auto dialog = new QDialog(this);
@@ -688,21 +949,25 @@ void Window::shortcutsDialog() {
     dialog->setObjectName("keyboardShortcutsDialog");
     dialog->setWindowTitle("Keyboard Shortcuts");
     auto v = new QVBoxLayout(dialog);
-    auto filter = new QLineEdit;
-    filter->setObjectName("shortcutFilter");
-    filter->setPlaceholderText("Filter by command or key…");
-    filter->setClearButtonEnabled(true);
-    filter->setAccessibleName("Filter shortcuts");
+    auto filter = ui::filterField(dialog, "shortcutFilter", "Filter shortcuts",
+                                  "Search by command, menu or key (Ctrl Shift T)…");
     v->addWidget(filter);
     auto shortcutTree = new QTreeWidget;
     shortcutTree->setObjectName("shortcutTree");
+    shortcutTree->setAccessibleName("Keyboard shortcuts and gestures");
     shortcutTree->setColumnCount(2);
+    shortcutTree->setItemDelegateForColumn(1, new ShortcutDelegate(shortcutTree));
     shortcutTree->setHeaderLabels({"Command", "Shortcut"});
     shortcutTree->setRootIsDecorated(false);
     shortcutTree->setUniformRowHeights(true);
+    shortcutTree->header()->setStretchLastSection(false);
     shortcutTree->header()->setSectionResizeMode(0, QHeaderView::Stretch);
     shortcutTree->header()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
     v->addWidget(shortcutTree, 1);
+    auto empty = ui::hint("No shortcuts match your search.\nTry a command like Save or press Esc to clear the search.");
+    empty->setObjectName("shortcutEmpty");
+    empty->setAlignment(Qt::AlignCenter);
+    v->addWidget(empty, 1);
     QHash<QString, QList<QAction *>> byKey; // one entry per action, even if listed twice
     QSet<QAction *> listed; // Search sits in View and Help; the reference lists it once
     std::function<void(QMenu *, QTreeWidgetItem *, const QString &)> collect = [&](QMenu *menu, QTreeWidgetItem *group,
@@ -720,7 +985,8 @@ void Window::shortcutsDialog() {
             QStringList keys;
             for (const auto &key : a->shortcuts())
                 keys << key.toString(QKeySequence::NativeText);
-            new QTreeWidgetItem(group, {prefix + cleanText(a->text()), keys.join("  or  ")});
+            auto row = new QTreeWidgetItem(group, {prefix + cleanText(a->text()), keys.join("  or  ")});
+            row->setData(1, Qt::UserRole, keys);
             for (const auto &key : keys)
                 if (!byKey[key].contains(a))
                     byKey[key] << a;
@@ -740,9 +1006,11 @@ void Window::shortcutsDialog() {
         }
     auto tools = new QTreeWidgetItem(shortcutTree, {"Tools"});
     tools->setFirstColumnSpanned(true);
-    for (const auto &info : toolInfos())
-        new QTreeWidgetItem(tools, {info.name, info.shortcut});
-    auto gestures = new QTreeWidgetItem(shortcutTree, {"Canvas and preview"});
+    for (const auto &info : toolInfos()) {
+        auto row = new QTreeWidgetItem(tools, {info.name, info.shortcut});
+        row->setData(1, Qt::UserRole, QStringList{info.shortcut});
+    }
+    auto gestures = new QTreeWidgetItem(shortcutTree, {"Canvas, preview and tabs"});
     gestures->setFirstColumnSpanned(true);
     for (const auto &[what, keys] : std::initializer_list<std::pair<const char *, const char *>>{
              {"Zoom canvas", "Mouse wheel"},
@@ -756,8 +1024,13 @@ void Window::shortcutsDialog() {
              {"Nudge placement", "Arrow keys"},
              {"Cycle overlapping UV faces", "Ctrl+Alt+click"},
              {"Orbit / zoom 3D preview", "Drag · mouse wheel"},
-             {"Close document tab", "Middle-click tab"}})
-        new QTreeWidgetItem(gestures, {what, keys});
+             {"Next document tab", "Ctrl+Tab"},
+             {"Previous document tab", "Ctrl+Shift+Tab"},
+             {"Close document tab", "Middle-click tab"}}) {
+        auto row = new QTreeWidgetItem(gestures, {what, keys});
+        if (!QKeySequence::fromString(keys).toString().isEmpty())
+            row->setData(1, Qt::UserRole, QStringList{keys});
+    }
     for (auto group : {tools, gestures}) {
         group->setFlags(Qt::ItemIsEnabled);
         auto font = group->font(0);
@@ -780,23 +1053,58 @@ void Window::shortcutsDialog() {
                              : "Shared shortcuts: " + conflicts.join("; "));
     note->setObjectName("shortcutNote");
     v->addWidget(note);
-    connect(filter, &QLineEdit::textChanged, dialog, [shortcutTree](const QString &text) {
+    auto buttons = new QDialogButtonBox(QDialogButtonBox::Close);
+    buttons->button(QDialogButtonBox::Close)->setAutoDefault(false);
+    auto count = ui::hint({});
+    count->setObjectName("shortcutCount");
+    auto footer = new QHBoxLayout;
+    footer->addWidget(count, 1);
+    footer->addWidget(buttons);
+    v->addLayout(footer);
+    connect(buttons, &QDialogButtonBox::rejected, dialog, &QDialog::close);
+    auto update = [shortcutTree, empty, count](const QString &text) {
+        const auto terms = text.simplified().split(' ', Qt::SkipEmptyParts);
+        const auto chord = searchShortcutText(text);
+        // Complete key combinations match one binding, so Ctrl+S never finds Ctrl+Shift+S.
+        const auto key = QKeySequence::fromString(chord).toString();
+        const bool exact = !key.isEmpty() && (chord.contains('+') || chord.size() == 1 ||
+                           (chord.startsWith('f') && chord.mid(1).toInt() > 0));
+        QTreeWidgetItem *first = nullptr;
+        int matches = 0;
         for (int i = 0; i < shortcutTree->topLevelItemCount(); ++i) {
             auto group = shortcutTree->topLevelItem(i);
             int shown = 0;
             for (int j = 0; j < group->childCount(); ++j) {
                 auto item = group->child(j);
-                const bool match = text.isEmpty() || item->text(0).contains(text, Qt::CaseInsensitive) ||
-                                   item->text(1).contains(text, Qt::CaseInsensitive);
+                const auto keys = item->text(1);
+                const auto description = group->text(0) + ' ' + item->text(0) + ' ' + keys;
+                const bool match = exact
+                    ? item->data(1, Qt::UserRole).toStringList().contains(key, Qt::CaseInsensitive)
+                    : std::all_of(terms.begin(), terms.end(), [&](const auto &term) {
+                          return description.contains(term, Qt::CaseInsensitive);
+                      });
                 item->setHidden(!match);
+                if (match && !first)
+                    first = item;
                 shown += match;
             }
             group->setHidden(!shown);
+            if (shown && !terms.isEmpty())
+                group->setExpanded(true);
+            matches += shown;
         }
+        count->setText(matches == 1 ? "1 shortcut" : QString("%1 shortcuts").arg(matches));
+        empty->setVisible(!matches);
+        shortcutTree->setVisible(matches > 0);
+        shortcutTree->setCurrentItem(first);
+        shortcutTree->scrollToTop();
+    };
+    connect(filter, &QLineEdit::textChanged, dialog, update);
+    connect(filter, &QLineEdit::returnPressed, shortcutTree, [shortcutTree] {
+        if (shortcutTree->currentItem())
+            shortcutTree->setFocus();
     });
-    auto buttons = new QDialogButtonBox(QDialogButtonBox::Close);
-    connect(buttons, &QDialogButtonBox::rejected, dialog, &QDialog::close);
-    v->addWidget(buttons);
+    update({});
     dialog->resize(620, 640);
     dialog->show();
     filter->setFocus();

@@ -5,8 +5,10 @@
 #include <QFile>
 #include <QFontDatabase>
 #include <QFontMetrics>
+#include <QLineEdit>
 #include <QPainter>
 #include <QSet>
+#include <QToolButton>
 #include <QtTest>
 #include <iterator>
 
@@ -85,6 +87,7 @@ class MaterialIconsTest : public QObject {
     void dprMetadataDoesNotCollide();
     void toolIconsUseSharedMapping();
     void themedNormalAndDisabledInk();
+    void clearFieldFollowsLiveTheme();
     void unknownNamesFailVisibly();
 };
 
@@ -205,6 +208,26 @@ void MaterialIconsTest::themedNormalAndDisabledInk() {
     }
 }
 
+void MaterialIconsTest::clearFieldFollowsLiveTheme() {
+    using namespace nova::ui;
+    const auto original = current();
+    apply(tokens(true, "violet"));
+    QLineEdit field;
+    field.setClearButtonEnabled(true);
+    field.setText("stone");
+    field.show();
+    auto clear = field.findChild<QToolButton *>();
+    QVERIFY(clear);
+    for (bool dark : {true, false, true}) {
+        const auto theme = tokens(dark, "violet");
+        apply(theme);
+        const auto expected = lineIcon("close", theme.icon, theme.disabled);
+        QCOMPARE(clear->icon().pixmap(QSize(24, 24), 1.0).toImage(), expected.pixmap(QSize(24, 24), 1.0).toImage());
+    }
+    QTest::mouseClick(clear, Qt::LeftButton);
+    QVERIFY(field.text().isEmpty());
+    apply(original);
+}
 void MaterialIconsTest::unknownNamesFailVisibly() {
     QVERIFY(nova::ui::lineIcon(QStringLiteral("not-a-material-icon")).isNull());
 }

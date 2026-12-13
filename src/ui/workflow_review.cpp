@@ -4,6 +4,9 @@
 #include "modelpanel.h"
 #include "scope.h"
 #include "timeline.h"
+#include "theme.h"
+#include <algorithm>
+#include <utility>
 #include <QDialog>
 #include <QDir>
 #include <QHBoxLayout>
@@ -100,8 +103,10 @@ bool Window::openRelatedAsset(const QString &path) {
 void Window::showRelatedAssets(QString path) {
     if (path.isEmpty())
         path = tabs->currentWidget() ? QDir(project).relativeFilePath(tabPath(tabs->currentWidget())) : nav.selected;
-    if (!mcp::logicalAsset(path) || project.isEmpty())
+    if (!mcp::logicalAsset(path) || project.isEmpty()) {
+        statusBar()->showMessage("Choose an asset in the open pack to see its references.", 5000);
         return;
+    }
     if (auto previous = findChild<QDialog *>("relatedAssetsDialog"))
         previous->close();
     auto dialog = new QDialog(this);
@@ -109,94 +114,217 @@ void Window::showRelatedAssets(QString path) {
     dialog->setAttribute(Qt::WA_DeleteOnClose);
     dialog->setWindowTitle("Related Assets");
     auto layout = new QVBoxLayout(dialog);
-    auto asset = new QLabel(dialog);
+    auto header = new QHBoxLayout;
+    auto button = [dialog](const QString &name, const QString &text) {
+        auto action = new QPushButton(text, dialog);
+        action->setObjectName("relatedAssets" + name);
+        action->setAutoDefault(false);
+        return action;
+    };
+    auto previous = button("Previous", "Back");
+    previous->setShortcut(QKeySequence("Alt+Left"));
+    previous->setToolTip("Previous reference (Alt+Left)");
+    header->addWidget(previous);
+    auto asset = ui::sectionTitle({}, dialog);
+    asset->setObjectName("relatedAssetsPath");
     asset->setTextFormat(Qt::PlainText);
     asset->setWordWrap(true);
     asset->setTextInteractionFlags(Qt::TextSelectableByMouse);
-    layout->addWidget(asset);
+    header->addWidget(asset, 1);
+    layout->addLayout(header);
+    auto searchRow = new QHBoxLayout;
+    auto filter = new QLineEdit(dialog);
+    filter->setObjectName("relatedAssetsFilter");
+    filter->setClearButtonEnabled(true);
+    filter->setPlaceholderText("Filter references by name, path or relationship…");
+    filter->setAccessibleName("Filter related assets");
+    searchRow->addWidget(filter, 1);
+    auto count = ui::hint({}, dialog);
+    count->setObjectName("relatedAssetsCount");
+    searchRow->addWidget(count);
+    auto earlier = button("PageBack", "Previous page");
+    auto later = button("PageNext", "Next page");
+    searchRow->addWidget(earlier);
+    searchRow->addWidget(later);
+    layout->addLayout(searchRow);
     auto list = new QListWidget(dialog);
     list->setObjectName("relatedAssetsList");
     list->setAccessibleName("Related assets and references");
-    layout->addWidget(list);
-    auto detail = new QLabel(dialog);
+    list->setTextElideMode(Qt::ElideMiddle);
+    list->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    layout->addWidget(list, 1);
+    auto detail = ui::hint({}, dialog);
     detail->setTextFormat(Qt::PlainText);
     detail->setWordWrap(true);
     detail->setTextInteractionFlags(Qt::TextSelectableByMouse);
     layout->addWidget(detail);
     auto actions = new QHBoxLayout;
     layout->addLayout(actions);
-    auto open = new QPushButton("Open asset", dialog);
-    open->setObjectName("relatedAssetsOpen");
-    actions->addWidget(open);
-    auto back = new QPushButton("Back to origin", dialog);
-    back->setObjectName("relatedAssetsBack");
+    auto open = button("Open", "Open asset");
+    ui::setPrimary(open);
+    auto explore = button("Explore", "Explore links");
+    explore->setToolTip("Follow this resource without switching editor tabs.");
+    auto back = button("Back", "Return to editor");
+    auto create = button("Create", "Create texture…");
+    create->setToolTip("Review a new texture at this missing reference.");
+    create->hide();
     actions->addWidget(back);
     actions->addStretch();
+    actions->addWidget(create);
+    actions->addWidget(explore);
+    actions->addWidget(open);
     const auto origin = QPointer(tabs->currentWidget());
     const auto root = project;
-    const auto populate = [this, asset, list](const QString &selected) {
-        asset->setText(selected);
-        list->clear();
-        const auto catalog = modelPanel->catalog();
-        constexpr int limit = 64;
-        auto add = [&](const QString &type, const QString &target, bool openable, const QString &message = {}) {
-            if (list->count() >= limit)
-                return;
-            auto row = new QListWidgetItem(type + " · " + target, list);
-            if (openable)
-                row->setData(Qt::UserRole, target);
-            row->setData(Qt::UserRole + 1, message.isEmpty() ? row->text() : message);
+    struct Link {
+        QString relation, target;
+        bool diagnostic = false;
+    };
+    struct Visit {
+        QString path, query;
+        int offset = 0, row = 0;
+    };
+    struct Browser {
+        QList<Link> links;
+        QList<Visit> history;
+        int offset = 0;
+    };
+    auto browser = std::make_shared<Browser>();
+    enum { Path = Qt::UserRole, Detail, Explore, MissingTexture };
+    constexpr int pageSize = 64;
+    // Match the complete graph first. Check files only for the visible page.
+    const auto canCreate = [this, root](const QString &target) {
+        if (root != project || collection.records.contains(target) || reviewRaster(target) ||
+            mc::Location::fromAsset(target, "textures").isEmpty() || !modelPanel->catalog()->providers(target).isEmpty())
+            return false;
+        mcp::Scope scope(root);
+        const auto available = [&](const QString &path) {
+            const auto state = scope.vacancy(path);
+            return state == mcp::Vacancy::Vacant || state == mcp::Vacancy::Missing;
         };
+        const auto editable = nativeDocumentPath(root, root + '/' + target);
+        return !editable.isEmpty() && !QFileInfo::exists(editable) && available(target) && available(target + ".mcmeta");
+    };
+    auto render = [this, root, browser, filter, count, earlier, later, list, canCreate] {
+        if (project != root)
+            return;
+        list->clear();
+        const auto query = filter->text().simplified().split(' ', Qt::SkipEmptyParts);
+        const auto catalog = modelPanel->catalog();
+        QList<int> filtered;
+        for (int i = 0; i < browser->links.size(); ++i) {
+            const auto &link = browser->links.at(i);
+            if (std::all_of(query.cbegin(), query.cend(), [&](const QString &term) {
+                return link.target.contains(term, Qt::CaseInsensitive) || link.relation.contains(term, Qt::CaseInsensitive);
+            }))
+                filtered.append(i);
+        }
+        const int matches = filtered.size();
+        if (browser->offset >= matches)
+            browser->offset = 0;
+        for (int i = browser->offset; i < qMin(matches, browser->offset + pageSize); ++i) {
+            const auto &link = browser->links.at(filtered.at(i));
+            const auto &target = link.target;
+            const auto doc = target.endsWith(".png.mcmeta") ? reviewRaster(target.chopped(7)) : nullptr;
+            const bool local = !link.diagnostic && (isLocalAsset(target) || (doc && doc->animated()));
+            const bool base = !local && !link.diagnostic && !catalog->providers(target).isEmpty();
+            const auto relation = local || link.diagnostic ? link.relation :
+                                  base ? QString("Base resource") : QString("Missing or unsafe reference");
+            auto row = new QListWidgetItem(relation + " · " + target, list);
+            row->setToolTip(row->text());
+            const bool editable = target.endsWith(".png") || target.endsWith(".png.mcmeta") ||
+                (!mc::Location::fromAsset(target, "models").isEmpty() && catalog->editable(target));
+            if (local && editable)
+                row->setData(Path, target);
+            if (local)
+                row->setData(Explore, target);
+            if (!local && !base && !link.diagnostic && canCreate(target))
+                row->setData(MissingTexture, target);
+            row->setData(Detail, local || link.diagnostic ? row->text() : link.relation + " · " + target +
+                (base ? "\nProvided by a base resource." : "\nCheck the reference and the pack path with F8."));
+        }
+        const bool pages = matches > pageSize;
+        earlier->setVisible(pages);
+        earlier->setEnabled(browser->offset > 0);
+        later->setVisible(pages);
+        later->setEnabled(browser->offset + pageSize < matches);
+        count->setText(pages ? QString("%1–%2 of %3").arg(browser->offset + 1)
+                               .arg(browser->offset + list->count()).arg(matches)
+                             : matches == 1 ? QString("1 link") : QString("%1 links").arg(matches));
+        if (!matches) {
+            auto row = new QListWidgetItem(query.isEmpty() ? "No related local assets" : "No matching references", list);
+            row->setData(Detail, query.isEmpty() ? "No references were found in the current index."
+                                                 : "Try a shorter name or clear the filter.");
+        }
+        list->setCurrentRow(0);
+    };
+    auto populate = [this, browser, previous, asset, filter, list, render](const Visit &visit) {
+        const auto &selected = visit.path;
+        asset->setText(selected);
+        previous->setEnabled(!browser->history.isEmpty());
+        const QSignalBlocker guard(filter);
+        filter->setText(visit.query);
+        browser->offset = visit.offset;
+        auto &links = browser->links;
+        links.clear();
+        const auto catalog = modelPanel->catalog();
         const auto texture = selected.endsWith(".png.mcmeta") ? selected.chopped(7) : selected;
         if (selected.endsWith(".png.mcmeta"))
-            add("Spritesheet", texture, isLocalAsset(texture));
+            links.append({"Spritesheet", texture});
         else if (texture.endsWith(".png")) {
             const auto doc = reviewRaster(texture);
             if ((doc && doc->animated()) || collection.records.contains(texture + ".mcmeta"))
-                add("Animation metadata", texture + ".mcmeta", true);
+                links.append({"Animation metadata", texture + ".mcmeta"});
         }
-        auto addAsset = [&](const QString &target, const QString &type) {
-            const bool local = isLocalAsset(target);
-            const bool navigable = target.endsWith(".png") ||
-                (!mc::Location::fromAsset(target, "models").isEmpty() && catalog->editable(target));
-            const bool builtIn = !local && !catalog->providers(target).isEmpty();
-            add(local ? type : builtIn ? QString("Base resource") : QString("Missing or unsafe reference"),
-                target, local && navigable);
-        };
-        for (const auto &target : catalog->dependencies(selected)) {
-            if (list->count() >= limit)
-                break;
-            addAsset(target, target.endsWith(".png") ? "Referenced texture" :
-                mc::Location::fromAsset(selected, "models").isEmpty() ? "Referenced model" : "Parent model");
-        }
-        for (const auto &target : catalog->dependents(selected, false)) {
-            if (list->count() >= limit)
-                break;
-            addAsset(target, texture.endsWith(".png") ? "Uses this texture" : "Dependent asset");
-        }
+        for (const auto &target : catalog->dependencies(selected))
+            links.append({target.endsWith(".png") ? "Referenced texture" :
+                          mc::Location::fromAsset(selected, "models").isEmpty() ? "Referenced model" : "Parent model", target});
+        for (const auto &target : catalog->dependents(selected, false))
+            links.append({texture.endsWith(".png") ? "Uses this texture" : "Dependent asset", target});
         const auto id = mc::Location::fromAsset(selected, "models");
-        if (!id.isEmpty() && list->count() < limit)
+        if (!id.isEmpty())
             for (const auto &message : catalog->model(id).diagnostics)
-                add("Model reference", message, false);
-        if (!list->count())
-            add("No related local assets", selected, false);
-        else if (list->count() == limit)
-            new QListWidgetItem("Additional references may exist", list);
-        list->setCurrentRow(0);
+                links.append({"Model reference", message, true});
+        render();
+        list->setCurrentRow(qBound(0, visit.row, qMax(0, list->count() - 1)));
     };
-    connect(list, &QListWidget::currentItemChanged, dialog, [open, detail](QListWidgetItem *item) {
-        open->setEnabled(item && item->data(Qt::UserRole).isValid());
-        detail->setText(item ? item->data(Qt::UserRole + 1).toString() : QString{});
+    connect(list, &QListWidget::currentItemChanged, dialog, [open, explore, detail, create](QListWidgetItem *item) {
+        open->setEnabled(item && item->data(Path).isValid());
+        explore->setEnabled(item && item->data(Explore).isValid());
+        create->setVisible(item && item->data(MissingTexture).isValid());
+        detail->setText(item ? item->data(Detail).toString() : QString{});
     });
-    const auto follow = [this, root, list, populate] {
+    connect(create, &QPushButton::clicked, dialog, [this, list, canCreate, render, alive = QPointer(dialog)] {
+        const auto item = list->currentItem();
+        if (!item)
+            return;
+        const auto target = item->data(MissingTexture).toString();
+        if (!target.isEmpty() && canCreate(target))
+            createResourceAsset(target);
+        if (alive)
+            render();
+    });
+    const auto follow = [this, root, list, browser, asset, filter, populate](bool edit) {
         if (project != root || !list->currentItem())
             return;
-        const auto target = list->currentItem()->data(Qt::UserRole).toString();
-        if (!target.isEmpty() && openRelatedAsset(target))
-            populate(target);
+        const auto target = list->currentItem()->data(edit ? Path : Explore).toString();
+        if (target.isEmpty() || (edit && !openRelatedAsset(target)))
+            return;
+        if (browser->history.size() >= 50)
+            browser->history.removeFirst();
+        browser->history.append({asset->text(), filter->text(), browser->offset, list->currentRow()});
+        populate({target, {}});
     };
-    connect(open, &QPushButton::clicked, dialog, follow);
-    connect(list, &QListWidget::itemActivated, dialog, follow);
+    connect(open, &QPushButton::clicked, dialog, [follow] { follow(true); });
+    connect(explore, &QPushButton::clicked, dialog, [follow] { follow(false); });
+    connect(list, &QListWidget::itemActivated, dialog, [follow] { follow(true); });
+    connect(filter, &QLineEdit::returnPressed, dialog, [follow] { follow(true); });
+    connect(filter, &QLineEdit::textChanged, dialog, [browser, render] { browser->offset = 0; render(); });
+    connect(previous, &QPushButton::clicked, dialog, [browser, populate] {
+        if (!browser->history.isEmpty())
+            populate(browser->history.takeLast());
+    });
+    connect(earlier, &QPushButton::clicked, dialog, [browser, render] { browser->offset -= pageSize; render(); });
+    connect(later, &QPushButton::clicked, dialog, [browser, render] { browser->offset += pageSize; render(); });
     back->setEnabled(bool(origin));
     if (origin)
         connect(origin, &QObject::destroyed, back, [back] { back->setEnabled(false); });
@@ -205,9 +333,10 @@ void Window::showRelatedAssets(QString path) {
             tabs->setCurrentWidget(origin);
         dialog->close();
     });
-    populate(path);
-    dialog->resize(550, 290);
+    populate({path, {}});
+    dialog->resize(660, 380);
     dialog->show();
+    filter->setFocus();
 }
 
 void Window::rememberComparison(Comparison comparison) {

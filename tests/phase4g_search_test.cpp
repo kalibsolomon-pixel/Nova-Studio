@@ -25,6 +25,17 @@ class Phase4gSearchTest : public QObject {
     std::unique_ptr<Window> window;
 
     QString scaleLabel() const { return qEnvironmentVariable("QT_SCALE_FACTOR", "1"); }
+    static bool displaysTexture(QListWidget *list, int row, QColor expected) {
+        const auto rect = list->visualItemRect(list->item(row));
+        if (!rect.isValid())
+            return false;
+        const auto pixels = list->viewport()->grab(rect).toImage();
+        for (int y = 0; y < pixels.height(); ++y)
+            for (int x = 0; x < pixels.width() / 4; ++x)
+                if (pixels.pixelColor(x, y) == expected)
+                    return true;
+        return false;
+    }
     static QStringList titles(const SearchIndex &index, const QString &query, int count) {
         QStringList out;
         for (const auto &result : index.query(query, count))
@@ -70,6 +81,7 @@ class Phase4gSearchTest : public QObject {
             QVERIFY(!dialog->isVisible());
         });
         window->activateWindow();
+        QVERIFY(QTest::qWaitForWindowActive(window.get()));
         QTest::keyClick(window.get(), Qt::Key_K, Qt::ControlModifier);
         QTRY_VERIFY(!QApplication::activeModalWidget());
     }
@@ -84,9 +96,11 @@ class Phase4gSearchTest : public QObject {
         meta.write(R"({"pack":{"pack_format":75,"description":"search"}})");
         meta.close();
         QImage image(16, 16, QImage::Format_RGBA8888);
-        image.fill(QColor(80, 120, 160));
-        for (int i = 0; i < 3000; ++i)
+        for (int i = 0; i < 3000; ++i) {
+            image.fill(QColor::fromHsv((37 * i) % 360, 120, 160));
             QVERIFY(image.save(QString("%1/assets/nova/textures/block/stone_variant_%2.png").arg(root).arg(i)));
+        }
+        image.fill(QColor(80, 120, 160));
         QVERIFY(image.save(root + "/assets/nova/textures/block/ruby_ore.png"));
         qApp->setProperty("settingsFile", temporary.filePath("search.ini"));
         QElapsedTimer started;
@@ -173,6 +187,110 @@ class Phase4gSearchTest : public QObject {
             file.write(QJsonDocument(rows).toJson());
         }
     }
+    void ranksExactAssetsBeforeVariantsAndUnderstandsResourceIds() {
+        SearchIndex index;
+        for (int i = 0; i < 100; ++i)
+            index.assets << QString("assets/nova/textures/block/ruby_%1.png").arg(i);
+        const QString texture = "assets/nova/textures/block/ruby.png";
+        const QString model = "assets/nova/models/block/ruby.json";
+        index.assets << "assets/other/textures/block/ruby.png" << texture << model;
+        index.finish();
+        using Scope = SearchIndex::Scope;
+        QCOMPARE(index.query("ruby").first().asset, index.assets.at(100));
+        QCOMPARE(index.query("NOVA:block/ruby", 1).first().asset, texture);
+        QCOMPARE(index.query("nova:block/ruby", 1, Scope::Models).first().asset, model);
+        QCOMPARE(index.query(R"(assets\nova\textures\block\ruby.png)").first().asset, texture);
+        index.projectRoot = "C:/My Packs/Example";
+        const auto quoted = QStringLiteral(R"("C:\My Packs\Example\assets\nova\textures\block\ruby.png")");
+        QCOMPARE(index.query(quoted, 1, Scope::Textures).value(0).asset, texture);
+        QCOMPARE(index.query("file:///C:/My%20Packs/Example/" + texture).value(0).asset, texture);
+        QVERIFY(index.query("C:/My Packs/Example Two/" + texture, 1, Scope::Textures).isEmpty());
+        QVERIFY(index.query("C:/Other/" + texture, 1, Scope::Textures).isEmpty());
+        QCOMPARE(index.query("", 20, Scope::Models).size(), 1);
+        QCOMPARE(index.query("r", 10, Scope::Textures).size(), 10);
+        QVERIFY(index.query("ruby", 10, Scope::Actions).isEmpty());
+        QVERIFY(index.query("unknown:block/ruby").isEmpty());
+    }
+    void matchesAlternateShortcutsAndRequiresEveryWord() {
+        SearchEntry entry;
+        entry.title = "Export Animation";
+        entry.shortcut = "Ctrl+E, Ctrl+Shift+E, F6";
+        QVERIFY(searchScore(entry, "ctrl+e") >= 150);
+        QVERIFY(searchScore(entry, "ctrl shift e") >= 150);
+        QVERIFY(searchScore(entry, "f6") >= 150);
+        QCOMPARE(searchScore(entry, "export export export export missing"), -1);
+    }
+    void thumbnailsFollowTheViewportAcrossAssetCategories() {
+        AssetModel previews;
+        previews.setIndex(Index::scan(root), root);
+        previews.setCategory("Items"); // All 3,001 test textures live under block.
+        SearchIndex index;
+        index.previews = &previews;
+        index.assets = previews.files();
+        index.finish();
+        QSet<QString> loaded;
+        connect(&previews, &AssetModel::assetIconReady, this, [&](const QString &path) { loaded.insert(path); });
+        SearchDialog dialog(index, window.get(), SearchIndex::Scope::Textures);
+        auto list = dialog.findChild<QListWidget *>("commandList");
+        QCOMPARE(list->count(), 60);
+        QCOMPARE(previews.pendingCount(), 0);
+        const auto first = list->item(0)->toolTip();
+        const auto distant = list->item(45)->toolTip();
+        QVERIFY(!previews.indexFor(first).isValid());
+        dialog.show();
+        QTRY_VERIFY(loaded.contains(first));
+        QTRY_COMPARE(previews.pendingCount(), 0);
+        QVERIFY(!loaded.contains(distant));
+        QVERIFY(loaded.size() < 25);
+        auto icon = previews.assetIcon(first).pixmap(22, 22);
+        QCOMPARE(icon.toImage().pixelColor(10, 10), QColor(80, 120, 160));
+        QVERIFY(displaysTexture(list, 0, QColor(80, 120, 160)));
+        list->scrollToItem(list->item(45), QAbstractItemView::PositionAtCenter);
+        QTRY_VERIFY(loaded.contains(distant));
+        QTRY_COMPARE(previews.pendingCount(), 0);
+        QVERIFY(loaded.size() < 50);
+        QVERIFY(displaysTexture(list, 45, QImage(root + '/' + distant).pixelColor(0, 0)));
+        dialog.close();
+    }
+    void assetScopeKeepsQueryAndDistinguishesFolders() {
+        search("stone_variant_1", [&](QDialog *dialog, QLineEdit *edit, QListWidget *list) {
+            auto scope = dialog->findChild<QComboBox *>("searchScope");
+            QVERIFY(scope);
+            QTest::keyClick(edit, Qt::Key_Tab, Qt::ControlModifier);
+            QCOMPARE(scope->currentText(), "Actions");
+            QVERIFY(!list->currentItem());
+            QTest::keyClick(edit, Qt::Key_Tab, Qt::ControlModifier);
+            QCOMPARE(scope->currentText(), "Textures");
+            QCOMPARE(dialog->findChild<QLabel *>("searchEnterHint")->text(), "open");
+            QCOMPARE(dialog->focusWidget(), edit);
+            QCOMPARE(edit->text(), "stone_variant_1");
+            QCOMPARE(list->currentItem()->text(), "stone_variant_1.png");
+            QCOMPARE(list->currentItem()->toolTip(), "assets/nova/textures/block/stone_variant_1.png");
+            const auto expected = QImage(root + '/' + list->currentItem()->toolTip()).pixelColor(0, 0);
+            QTRY_VERIFY_WITH_TIMEOUT(displaysTexture(list, 0, expected), 3000);
+            if (!evidence.isEmpty()) {
+                QTest::qWait(50);
+                QVERIFY(dialog->grab().save(evidence + "/search-textures.png"));
+            }
+            QCOMPARE(list->count(), 60);
+            list->scrollToBottom();
+            QTRY_VERIFY(list->count() > 60);
+            list->setCurrentRow(list->count() - 1);
+            const int previous = list->currentRow();
+            QTest::keyClick(edit, Qt::Key_PageDown);
+            QCOMPARE(list->currentRow(), previous + 8);
+            list->setFocus();
+            QTest::keyClick(list, Qt::Key_Backspace);
+            QCOMPARE(edit->text(), "stone_variant_");
+            QCOMPARE(list->currentRow(), 0);
+            QCOMPARE(dialog->focusWidget(), edit);
+            QTest::keyClick(edit, Qt::Key_Tab, Qt::ControlModifier);
+            QCOMPARE(scope->currentText(), "Models");
+            QVERIFY(!list->currentItem());
+            QTest::keyClick(edit, Qt::Key_Return);
+            QVERIFY(dialog->isVisible());
+        });
+    }
     void opensFromEveryWorkspaceWithTheKeyboard() {
         for (const auto &preset : {"essentials", "texture", "animation", "model", "uv"}) {
             window->findChild<QAction *>(QString("workspacePreset-") + preset)->trigger();
@@ -195,6 +313,8 @@ class Phase4gSearchTest : public QObject {
         window->findChild<QAction *>("workspacePreset-essentials")->trigger();
         // Ctrl+Shift+P keeps working.
         onModal("commandPalette", [](QDialog *dialog) { dialog->reject(); });
+        window->activateWindow();
+        QVERIFY(QTest::qWaitForWindowActive(window.get()));
         QTest::keyClick(window.get(), Qt::Key_P, Qt::ControlModifier | Qt::ShiftModifier);
         QTRY_VERIFY(!QApplication::activeModalWidget());
     }
@@ -224,6 +344,51 @@ class Phase4gSearchTest : public QObject {
         search("ruby_ore", [](QDialog *, QLineEdit *edit, QListWidget *) { QTest::keyClick(edit, Qt::Key_Return); });
         QTRY_VERIFY(window->activeCanvas());
         QVERIFY(window->activeCanvas()->document->path.endsWith("ruby_ore.png"));
+    }
+    void switchOpenTabKeepsUnsavedPixels() {
+        auto tabs = window->findChild<QTabWidget *>("editorTabs");
+        QVERIFY(tabs);
+        const auto index = window->searchIndex();
+        index.openAsset("assets/nova/textures/block/ruby_ore.png");
+        auto ruby = window->activeCanvas();
+        QVERIFY(ruby && ruby->document->path.endsWith("ruby_ore.png"));
+        ruby->document->draw({0, 0}, {0, 0}, qRgba(1, 2, 3, 255));
+        ruby->document->finish();
+        ruby->changed();
+        const auto revert = qScopeGuard([ruby] {
+            ruby->document->undo();
+            ruby->changed();
+        });
+        index.openAsset("assets/nova/textures/block/stone_variant_1.png");
+        QVERIFY(window->activeCanvas() != ruby);
+        const auto count = tabs->count();
+        onModal("commandPalette", [&](QDialog *dialog) {
+            auto edit = dialog->findChild<QLineEdit *>("commandQuery");
+            auto list = dialog->findChild<QListWidget *>("commandList");
+            QCOMPARE(dialog->findChild<QComboBox *>("searchScope")->currentText(), "Open tabs");
+            QCOMPARE(list->count(), count);
+            edit->setText("nova:block/ruby_ore");
+            QCOMPARE(list->count(), 1);
+            QVERIFY(displaysTexture(list, 0, QColor(1, 2, 3)));
+            edit->setText('"' + QDir::toNativeSeparators(ruby->document->path) + '"');
+            QCOMPARE(list->count(), 1);
+            edit->clear();
+            if (!evidence.isEmpty())
+                QVERIFY(dialog->grab().save(evidence + "/search-tabs.png"));
+            QTest::keyClicks(edit, "ruby unsaved");
+            QCOMPARE(dialog->findChild<QLabel *>("searchEnterHint")->text(), "switch");
+            QCOMPARE(list->count(), 1);
+            QVERIFY(list->currentItem());
+            QVERIFY(list->currentItem()->text().contains("ruby_ore.png"));
+            QVERIFY(list->currentItem()->data(Qt::AccessibleTextRole).toString().contains("unsaved"));
+            QTest::keyClick(edit, Qt::Key_Return);
+        });
+        window->activateWindow();
+        QVERIFY(QTest::qWaitForWindowActive(window.get()));
+        QTest::keyClick(window.get(), Qt::Key_P, Qt::ControlModifier);
+        QCOMPARE(tabs->count(), count);
+        QCOMPARE(window->activeCanvas(), ruby);
+        QCOMPARE(ruby->document->image.pixel(0, 0), qRgba(1, 2, 3, 255));
     }
     void footerNeverCutsResultText() {
         search("", [](QDialog *, QLineEdit *edit, QListWidget *list) {
@@ -279,6 +444,17 @@ class Phase4gSearchTest : public QObject {
             QTest::keyClick(edit, Qt::Key_Return);
         });
         QTRY_COMPARE(focused, QString("preferenceAccent"));
+        onModal("preferencesDialog", [&](QDialog *dialog) {
+            QTest::qWait(50);
+            if (dialog->focusWidget())
+                focused = dialog->focusWidget()->objectName();
+            dialog->reject();
+        });
+        search("vanilla texture cache location", [](QDialog *, QLineEdit *edit, QListWidget *list) {
+            QCOMPARE(list->currentItem()->text(), "Vanilla texture cache location");
+            QTest::keyClick(edit, Qt::Key_Return);
+        });
+        QTRY_COMPARE(focused, QString("preferenceBaselineLocation"));
         // MCP results open the matching page of the MCP Integration window.
         search("set up an ai agent", [](QDialog *, QLineEdit *edit, QListWidget *) { QTest::keyClick(edit, Qt::Key_Return); });
         auto mcp = window->findChild<QDialog *>("mcpAccessDialog");
@@ -349,6 +525,7 @@ class Phase4gSearchTest : public QObject {
             index.assets << QString("assets/minecraft/textures/%1/item_%2_%3.png")
                                 .arg(i % 7 ? "block" : "item").arg(i).arg(i % 13 ? "plain" : "glowing");
         index.finish();
+        QCOMPARE(index.query("item", -1, SearchIndex::Scope::Textures).size(), 50000);
         QList<double> keystrokes;
         for (const auto &query : {"g", "gl", "glo", "glow", "glowi", "glowing", "glowing 4", "glowing 42"}) {
             QElapsedTimer timer;

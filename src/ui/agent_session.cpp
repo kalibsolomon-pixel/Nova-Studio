@@ -5,11 +5,16 @@
 // accepts only a bridge started by this agent, and ends with the session, a revoke or a project switch.
 #include "window.h"
 #include "changeset.h"
+#include "changeset_review.h"
 #include "clients.h"
 #include "service.h"
 #include "agent_client.h"
 #include "agent_conversation.h"
+#include "agent_tasks.h"
+#include "texture_edit.h"
+#include "panels.h"
 #include "theme.h"
+#include <algorithm>
 #include <QAbstractItemView>
 #include <QApplication>
 #include <QCheckBox>
@@ -17,6 +22,7 @@
 #include <QComboBox>
 #include <QCompleter>
 #include <QDialog>
+#include <QDeadlineTimer>
 #include <QDir>
 #include <QFileDialog>
 #include <QFileInfo>
@@ -28,12 +34,14 @@
 #include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
+#include <QMenu>
 #include <QMessageBox>
 #include <QPointer>
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QRegularExpression>
 #include <QScrollBar>
+#include <QStatusBar>
 #include <QSet>
 #include <QStackedWidget>
 #include <QStandardItemModel>
@@ -157,14 +165,51 @@ class Composer final : public QPlainTextEdit {
         }
         suggest();
     }
+    AgentTask task;
+    void forgetTasks() {
+        // A generated heading can name a destination or request a save in
+        // the old pack. Keep the user's unsent description across sessions.
+        const auto text = toPlainText();
+        const bool prepared = task.matches(text);
+        const auto description = prepared ? text.section('\n', 1 + task.targets.size()) : QString{};
+        task = {};
+        draft.task = {};
+        for (auto &item : history)
+            item.task = {};
+        if (prepared) {
+            setPlainText(description);
+            moveCursor(QTextCursor::End);
+        }
+    }
     void remember(const QString &text) {
-        if (history.isEmpty() || history.last() != text)
-            history.append(text);
+        if (!history.isEmpty() && history.last().text == text)
+            history.removeLast();
+        history.append(Entry{text, task.matches(text) ? task : AgentTask{}, ++sequence});
         if (history.size() > 30)
             history.removeFirst();
         position = -1;
-        draft.clear();
+        task = {};
+        draft = {};
         clear();
+    }
+    quint64 lastRequest() const { return sequence; }
+    bool canRevise(quint64 id) const {
+        return document()->isEmpty() && std::any_of(history.cbegin(), history.cend(), [id](const auto &entry) {
+            return entry.id == id && !entry.task.message.isEmpty();
+        });
+    }
+    void revise(quint64 id) {
+        if (!canRevise(id))
+            return;
+        for (const auto &entry : std::as_const(history))
+            if (entry.id == id) {
+                position = -1;
+                task = entry.task;
+                setPlainText(entry.text);
+                moveCursor(QTextCursor::End);
+                setFocus();
+                return;
+            }
     }
 
   protected:
@@ -189,16 +234,18 @@ class Composer final : public QPlainTextEdit {
         if (event->modifiers() == Qt::NoModifier && !cursor.hasSelection() && !history.isEmpty() &&
             ((key == Qt::Key_Up && firstLine) || (key == Qt::Key_Down && position >= 0))) {
             if (position < 0) {
-                draft = toPlainText();
+                draft = {toPlainText(), task};
                 position = int(history.size());
             }
             position = qBound(0, position + (key == Qt::Key_Up ? -1 : 1), int(history.size()));
             if (position == history.size()) {
-                setPlainText(draft);
+                task = draft.task;
+                setPlainText(draft.text);
                 position = -1;
                 moveCursor(QTextCursor::End);
             } else {
-                setPlainText(history.at(position));
+                task = history.at(position).task;
+                setPlainText(history.at(position).text);
                 moveCursor(QTextCursor::Start);
             }
             return;
@@ -209,8 +256,10 @@ class Composer final : public QPlainTextEdit {
   private:
     QCompleter *completer;
     QStandardItemModel *choices;
-    QStringList history;
-    QString draft;
+    struct Entry { QString text; AgentTask task; quint64 id = 0; };
+    quint64 sequence = 0;
+    QList<Entry> history;
+    Entry draft;
     int position = -1;
 
     void suggest() {
@@ -542,6 +591,130 @@ QString usageText(const acp::Session::Usage &usage) {
     return parts.join(" · ");
 }
 
+class TaskStarters final : public QWidget {
+    QLabel *hint, *active;
+    QWidget *actions, *assetActions;
+    QPushButton *recolour, *check, *retexture, *related;
+    QString asset;
+    bool ready = false, prepared = false, bridge = false;
+    void updateActions() {
+        actions->setVisible(ready && !prepared);
+        recolour->setVisible(bridge);
+        check->setVisible(bridge);
+        assetActions->setVisible(bridge && !asset.isEmpty());
+        retexture->setVisible(asset.endsWith(".png"));
+        hint->setText(!ready && prepared ? "Drawing ready to review. Start a session to edit or send your request." :
+                      !ready ? "Messages will appear here once you send a prompt." :
+                      prepared ? "Review your request below. Use Edit task to change the details." :
+                      bridge ? "Start with a task or write your own message." :
+                               "Preview a drawing in chat while Nova tools are disconnected.");
+    }
+  public:
+    std::function<void(AgentTask)> prepare;
+    explicit TaskStarters(QWidget *parent) : QWidget(parent) {
+        auto body = new QVBoxLayout(this);
+        body->setSpacing(ui::PanelPadding);
+        body->addStretch();
+        auto icon = new QLabel(this);
+        icon->setObjectName("acpWelcomeIcon");
+        icon->setPixmap(ui::lineIcon("chat", ui::current().muted).pixmap(QSize(32, 32), devicePixelRatioF()));
+        body->addWidget(icon, 0, Qt::AlignHCenter);
+        hint = new QLabel(this);
+        hint->setObjectName("acpWelcomeText");
+        hint->setProperty("role", "strong");
+        hint->setAlignment(Qt::AlignCenter);
+        hint->setWordWrap(true);
+        body->addWidget(hint);
+        actions = new QWidget(this);
+        auto groups = new QVBoxLayout(actions);
+        groups->setContentsMargins(0, 0, 0, 0);
+        groups->setSpacing(ui::PanelPadding);
+        auto buttons = new QHBoxLayout;
+        groups->addLayout(buttons);
+        buttons->setContentsMargins(0, 0, 0, 0);
+        buttons->addStretch();
+        auto add = [&](QHBoxLayout *row, const QString &label, const QString &icon, const QString &name, AgentTask::Kind kind) {
+            auto button = new QPushButton(ui::lineIcon(icon), label);
+            button->setObjectName(name);
+            button->setAutoDefault(false);
+            row->addWidget(button);
+            connect(button, &QPushButton::clicked, this, [this, kind] {
+                AgentTask seed;
+                seed.kind = kind;
+                if (prepare)
+                    prepare(seed);
+            });
+            return button;
+        };
+        add(buttons, "Create pixel art…", "brush", "acpStartDrawing", AgentTask::Draw);
+        recolour = add(buttons, "Recolour textures…", "palette", "acpStartRecolour", AgentTask::Recolour);
+        check = add(buttons, "Check pack…", "check", "acpStartCheck", AgentTask::Audit);
+        buttons->addStretch();
+        assetActions = new QWidget(actions);
+        auto context = new QVBoxLayout(assetActions);
+        context->setContentsMargins(0, ui::SpaceS, 0, 0);
+        context->setSpacing(ui::SpaceM);
+        active = ui::hint({}, assetActions);
+        active->setTextFormat(Qt::PlainText);
+        active->setObjectName("acpWelcomeAsset");
+        active->setAlignment(Qt::AlignCenter);
+        context->addWidget(active);
+        auto shortcuts = new QHBoxLayout;
+        context->addLayout(shortcuts);
+        shortcuts->addStretch();
+        retexture = add(shortcuts, "Retexture…", "pencil", "acpStartRetexture", AgentTask::Retexture);
+        related = add(shortcuts, "Find related assets…", "search", "acpStartRelated", AgentTask::Related);
+        shortcuts->addStretch();
+        groups->addWidget(assetActions);
+        body->addWidget(actions);
+        body->addStretch();
+        updateActions();
+    }
+    void setPrepared(bool value) {
+        if (prepared != value) {
+            prepared = value;
+            updateActions();
+        }
+    }
+    void setAccess(bool available, bool connected, const QString &path) {
+        ready = available;
+        bridge = connected;
+        asset = connected ? path : QString{};
+        active->setText("Active tab · " + active->fontMetrics().elidedText(asset, Qt::ElideMiddle, 330));
+        active->setToolTip(asset);
+        active->setAccessibleName("Active tab · " + asset);
+        retexture->setToolTip("Prepare a retexture request for " + asset);
+        related->setToolTip("Find what uses " + asset + " and what it depends on.");
+        updateActions();
+    }
+};
+
+// Use the same clipped layer write as Apply, then composite without committing
+// it. These local comparisons never become part of the agent's prompt.
+AgentConversation::OverlayPreview previewOverlay(const Document &doc, const mcp::PixelOverlay &overlay,
+                                                  const QJsonObject &drawing) {
+    AgentConversation::OverlayPreview preview;
+    const auto layer = doc.layer(overlay.layer);
+    if (!layer || doc.activeLayer() != overlay.layer || doc.activeFrame() != overlay.frame) {
+        preview.problem = "The active layer or frame changed. Request a fresh overlay.";
+        return preview;
+    }
+    QImage result;
+    const auto failure = texture::apply("put_pixels", overlay.pixelArguments(drawing), layer->pixels, doc.selection(), &result);
+    if (!failure.ok()) {
+        preview.problem = failure.message;
+        return preview;
+    }
+    preview.clipped = !doc.selection().isNull();
+    preview.before = doc.image;
+    preview.after = doc.compositeWith(layer->id, result);
+    if (!layer->visible)
+        preview.problem = "This layer is hidden. Show it and request a fresh overlay.";
+    else if (result == layer->pixels)
+        preview.problem = "No pixels would change. Check the selection and overlay transparency.";
+    return preview;
+}
+
 class AgentSessionDialog : public QDialog {
   public:
     QPointer<acp::Session> session;
@@ -552,6 +725,12 @@ class AgentSessionDialog : public QDialog {
     QHBoxLayout *settingsRow;
     QMap<QString, QPointer<QWidget>> settings; // "mode" or a config option id → label and picker
     QCheckBox *mentionAsset;
+    QPointer<QToolButton> resume;
+    ArtworkReply artwork;
+    std::function<void(ArtworkReply)> allowEditing;
+    std::function<void(const QString &)> drawInFolder;
+    std::optional<mcp::PixelOverlay> overlay;
+    QString expectedPng, createdDocument;
     QLabel *status, *statusDetail, *access, *notice;
     QLineEdit *program, *arguments;
     Composer *prompt;
@@ -560,9 +739,66 @@ class AgentSessionDialog : public QDialog {
     QWidget *authRow;
     acp::AgentProgram activeProgram;
     AgentConversation *conversation;
+    QPushButton *reviewChanges = nullptr;
+    QString reviewGroup;
+    QHash<QString, int> previousEdits;
+    void beginReview(const mcp::Changeset &group) {
+        reviewGroup = group.id;
+        previousEdits.clear();
+        for (const auto &entry : group.entries)
+            previousEdits.insert(entry.path, entry.edits);
+    }
+    void finishReview(mcp::ChangesetQueue *queue) {
+        const auto &group = queue->current();
+        if (!reviewChanges || reviewGroup.isEmpty())
+            return;
+        QList<AgentConversation::TextureChange> changes;
+        for (const auto &entry : group.entries)
+            if (entry.edits > (reviewGroup == group.id ? previousEdits.value(entry.path) : 0) &&
+                !entry.beforeImage.isNull() && !entry.afterImage.isNull() && entry.path.endsWith(".png"))
+                changes.append({entry.path, entry.beforeImage, entry.afterImage});
+        previousEdits.clear();
+        reviewGroup.clear();
+        const auto buttons = conversation->showTextureChanges(changes);
+        for (int i = 0; i < buttons.size(); ++i) {
+            const auto path = changes.at(i).path;
+            auto button = buttons.at(i);
+            connect(button, &QPushButton::clicked, button, [this, path] {
+                reviewChanges->click();
+                if (auto panel = findChild<ChangesetReviewPanel *>("changesetReview"))
+                    panel->selectAsset(path);
+            });
+            connect(queue, &mcp::ChangesetQueue::changed, button, [queue, button, id = group.id, path] {
+                if (!button->isEnabled())
+                    return;
+                const auto &current = queue->current();
+                if (current.id != id || std::none_of(current.entries.cbegin(), current.entries.cend(),
+                        [&](const auto &entry) { return entry.path == path; })) {
+                    button->setEnabled(false);
+                    button->setToolTip("This comparison is no longer in Agent Changes.");
+                }
+            });
+        }
+    }
     QPushButton *start, *edit, *revoke, *send, *cancel, *stop;
     PermissionCard *permission;
     explicit AgentSessionDialog(QWidget *parent) : QDialog(parent) {}
+    void returnToEditor() {
+        if (!resume || !session || session->state() != acp::Session::State::Ready)
+            return;
+        if (auto viewer = findChild<QDialog *>("acpChangesDialog"))
+            viewer->hide();
+        resume->show();
+        hide();
+        parentWidget()->activateWindow();
+    }
+    void restore() {
+        if (resume)
+            resume->hide();
+        showNormal();
+        raise();
+        activateWindow();
+    }
     // One line for things the user should know that are not part of the conversation.
     void tell(const QString &message, const QString &severity = "info") {
         appearance(notice, "severity", severity);
@@ -572,10 +808,41 @@ class AgentSessionDialog : public QDialog {
 };
 } // namespace
 
-void Window::showAgentSession() {
-    if (auto existing = findChild<QDialog *>("acpSessionDialog")) {
-        existing->raise();
-        existing->activateWindow();
+QWidget *Window::agentPackActions(QWidget *parent) {
+    auto picker = new QWidget(parent);
+    picker->setObjectName("agentPackActions");
+    auto row = new QHBoxLayout(picker);
+    row->setContentsMargins(0, 0, 0, 0);
+    row->setSpacing(ui::SpaceM);
+    const auto add = [=](const QString &title, const QString &name) {
+        auto button = new QPushButton(title, picker);
+        button->setAutoDefault(false);
+        button->setObjectName(name);
+        row->addWidget(button);
+        return button;
+    };
+    auto open = add("Open pack…", "agentOpenPack");
+    auto recent = add("Recent packs", "agentRecentPacks");
+    auto create = add("New pack…", "agentNewPack");
+    row->addStretch();
+    connect(open, &QPushButton::clicked, findChild<QAction *>("openProjectCommand"), &QAction::trigger);
+    connect(create, &QPushButton::clicked, findChild<QAction *>("newProjectCommand"), &QAction::trigger);
+    recent->setMenu(recentMenu);
+    const auto refresh = [this, recent, picker] {
+        picker->setVisible(project.isEmpty());
+        recent->setVisible(recentMenu->isEnabled());
+    };
+    connect(recentMenu->menuAction(), &QAction::changed, picker, refresh);
+    connect(this, &QWidget::windowTitleChanged, picker, refresh);
+    refresh();
+    return picker;
+}
+
+void Window::showAgentSession(const QString &textureFolder) {
+    if (auto existing = static_cast<AgentSessionDialog *>(findChild<QDialog *>("acpSessionDialog"))) {
+        existing->restore();
+        if (!textureFolder.isEmpty())
+            existing->drawInFolder(textureFolder);
         return;
     }
     ensureMcpService();
@@ -583,6 +850,13 @@ void Window::showAgentSession() {
     dialog->setObjectName("acpSessionDialog");
     dialog->setWindowTitle("Agent Session");
     dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->resume = new QToolButton(statusBar());
+    dialog->resume->setObjectName("acpResumeSession");
+    dialog->resume->setToolTip("Return to Agent Session to continue, stop or revoke access.");
+    dialog->resume->hide();
+    statusBar()->addPermanentWidget(dialog->resume);
+    connect(dialog->resume, &QToolButton::clicked, dialog, &AgentSessionDialog::restore);
+    connect(dialog, &QObject::destroyed, dialog->resume, &QObject::deleteLater);
     auto layout = new QVBoxLayout(dialog);
     layout->setContentsMargins(ui::PanelPadding, ui::PanelPadding, ui::PanelPadding, ui::PanelPadding);
     layout->setSpacing(ui::PanelPadding);
@@ -734,15 +1008,41 @@ void Window::showAgentSession() {
         controls->addWidget(button);
     }
     controls->addStretch();
+    auto editor = new QPushButton("Return to editor", dialog);
+    editor->setObjectName("acpReturnToEditor");
+    editor->setAutoDefault(false);
+    editor->setToolTip("Keep this session and its current access. Return from the status bar.");
+    controls->addWidget(editor);
+    connect(editor, &QPushButton::clicked, dialog, &AgentSessionDialog::returnToEditor);
+    if (changesets) {
+        auto review = new QPushButton(dialog);
+        dialog->reviewChanges = review;
+        review->setObjectName("acpReviewChanges");
+        review->setAutoDefault(false);
+        review->setToolTip("Compare agent edits, decide what to keep or undo an earlier group.");
+        controls->addWidget(review);
+        auto updateReview = [this, review] {
+            const auto &set = changesets->current();
+            const auto count = set.count(mcp::ChangeEntry::Status::Pending);
+            review->setText(count ? QString("Review changes (%1)…").arg(count) : QString("Review changes…"));
+            review->setVisible(!set.entries.isEmpty() || changesets->canUndo() || changesets->canRedo());
+        };
+        connect(changesets, &mcp::ChangesetQueue::changed, review, updateReview);
+        updateReview();
+        connect(review, &QPushButton::clicked, dialog, [this, dialog] {
+            showAgentChanges(dialog, "acpChangesDialog", [dialog] { dialog->returnToEditor(); });
+        });
+    }
     sessionSection->addLayout(controls);
     auto projectHint = ui::hint("Open a resource pack to start a session.", dialog);
     projectHint->setObjectName("acpProjectHint");
     sessionSection->addWidget(projectHint);
+    sessionSection->addWidget(agentPackActions(dialog));
 
     auto conversationSection = section(layout, "Conversation", 1);
     auto transcript = new QStackedWidget(dialog);
     transcript->setMinimumHeight(8 * ui::ControlHeight);
-    auto empty = ui::emptyState("Messages will appear here once you send a prompt.", transcript, "chat");
+    auto empty = new TaskStarters(transcript);
     dialog->conversation = new AgentConversation(dialog);
     dialog->conversation->setObjectName("acpConversation");
     transcript->addWidget(empty);
@@ -965,8 +1265,34 @@ void Window::showAgentSession() {
     conversationSection->addLayout(promptRow);
     auto composerHints = new QHBoxLayout;
     composerHints->setSpacing(ui::SpaceL);
-    composerHints->addWidget(ui::hint("Enter to send · Shift+Enter for a new line · Up for history · / for commands",
-                                      dialog), 1);
+    auto tasks = new QPushButton("Edit task…", dialog);
+    tasks->setObjectName("acpTasks");
+    tasks->setAutoDefault(false);
+    // Reserve the longer label before the first layout so typing or undoing
+    // a task heading never shifts the composer controls.
+    tasks->ensurePolished();
+    tasks->setMinimumWidth(tasks->sizeHint().width());
+    tasks->setToolTip("Prepare a message for this pack and review it before sending.");
+    composerHints->addWidget(tasks);
+    auto taskSummary = ui::hint({}, dialog);
+    taskSummary->setObjectName("acpTaskSummary");
+    taskSummary->setWordWrap(true);
+    taskSummary->setTextFormat(Qt::PlainText);
+    composerHints->addWidget(taskSummary, 1);
+    const auto updateTask = [dialog, taskSummary, tasks, empty] {
+        const auto &task = dialog->prompt->task;
+        const auto text = dialog->prompt->toPlainText().trimmed();
+        const bool prepared = task.matches(text);
+        empty->setPrepared(prepared);
+        tasks->setText(prepared ? "Edit task…" : "Tasks…");
+        taskSummary->setText(prepared ? task.summary() :
+            !task.message.isEmpty() && !text.isEmpty() ? "Plain message · Task instructions and attachments removed" :
+            "Enter to send · Shift+Enter for a new line · ↑ history · / commands");
+        taskSummary->setToolTip(prepared ? "Edit the description below the task heading. Use Edit task to change other details."
+                                         : "Enter sends your message. Shift+Enter adds a new line.");
+    };
+    connect(dialog->prompt, &QPlainTextEdit::textChanged, dialog, updateTask);
+    updateTask();
     // Names the open asset's pack path in the prompt, so the agent can look it up with Nova's tools.
     dialog->mentionAsset = new QCheckBox("Mention the open asset", dialog);
     dialog->mentionAsset->setObjectName("acpMentionAsset");
@@ -983,14 +1309,112 @@ void Window::showAgentSession() {
                !mcpService->authorizedProject().isEmpty();
     };
     // The open document's path inside the session's pack, or empty.
-    const auto openAsset = [this] {
-        const auto path = tabPath(tabs->currentWidget());
+    const auto packTab = [this](QWidget *page) {
+        if (auto canvas = dynamic_cast<Canvas *>(page); canvas && baselineDocs.contains(canvas->document->id()))
+            return QString{};
+        const auto path = tabPath(page);
         if (path.isEmpty() || project.isEmpty())
             return QString{};
         const auto relative = QDir::fromNativeSeparators(QDir(project).relativeFilePath(path));
         return relative.startsWith("../") || QDir::isAbsolutePath(relative) ? QString{} : relative;
     };
-    auto refresh = [this, dialog, ours, choose, recheck, projectHint, outputToggle, form, choice, openAsset] {
+    const auto openAsset = [this, packTab] { return packTab(tabs->currentWidget()); };
+    const auto refreshMention = [dialog, openAsset] {
+        const auto &task = dialog->prompt->task;
+        const bool targeted = !task.asset.isEmpty() && task.matches(dialog->prompt->toPlainText().trimmed());
+        const auto path = targeted ? task.asset : openAsset();
+        dialog->mentionAsset->setText(targeted ? "Include task asset details" : "Mention the open asset");
+        dialog->mentionAsset->setEnabled(!path.isEmpty());
+        dialog->mentionAsset->setToolTip(path.isEmpty() ? "Open an asset from this pack to mention it."
+                                                       : "Include " + path + " and its current Nova tool handles.");
+    };
+    connect(dialog->prompt, &QPlainTextEdit::textChanged, dialog, refreshMention);
+    const auto referenceImage = [this](const QString &path) -> QImage {
+        const auto doc = reviewRaster(path);
+        if (!doc || doc->strokeOpen() || baselineDocs.contains(doc->id()) || !isLocalAsset(path))
+            return {};
+        for (int i = 0; i < tabs->count(); ++i)
+            if (auto canvas = dynamic_cast<Canvas *>(tabs->widget(i)); canvas && canvas->document == doc &&
+                (canvas->interactionActive() || canvas->hasFloating()))
+                return {};
+        return doc->image;
+    };
+    const auto composeTask = [this, dialog, ours, openAsset, packTab, referenceImage, refreshMention](
+                                 AgentTask seed, const QString &folder = {}) {
+        const bool offline = !dialog->session || dialog->session->state() == acp::Session::State::Ended;
+        if (!folder.isEmpty()) {
+            if (!dialog->prompt->document()->isEmpty())
+                return dialog->tell("Your message is still here. Send or clear it before starting a new drawing.", "info");
+            if (!offline && (!ours() || dialog->session->state() != acp::Session::State::Ready))
+                return dialog->tell("Wait for a connected session before preparing another drawing.", "info");
+            if (!collection.directories.contains(folder) || !agentTextureFolder(folder))
+                return dialog->tell("This texture folder is no longer available.", "warning");
+        } else if (!ours())
+            return;
+        const auto pack = project;
+        const auto grant = dialog->grant;
+        auto brief = dialog->prompt->toPlainText();
+        const auto &previous = dialog->prompt->task;
+        const bool prepared = previous.matches(brief);
+        if (prepared)
+            brief = brief.section('\n', 1 + previous.targets.size());
+        AgentTaskContext context;
+        context.chatOnly = offline || !mcpService->clientConnected();
+        if (context.chatOnly && prepared && !previous.chatPreview())
+            return dialog->tell("Reconnect Nova tools to edit this task, or clear the message to start a chat preview.", "warning");
+        if (!context.chatOnly) {
+            context.asset = openAsset();
+            context.referenceImage = referenceImage;
+            for (int i = 0; i < tabs->count(); ++i)
+                if (const auto path = packTab(tabs->widget(i)); !path.isEmpty())
+                    context.openAssets.append(path);
+            const auto config = ProjectConfig::load(project);
+            if (config.diagnostic.isEmpty())
+                context.styleNotes = config.styleNotes().json();
+        }
+        context.preferredFolder = folder.isEmpty() ? nav.directory : folder;
+        context.folders = collection.directories.keys();
+        if (!context.chatOnly)
+            context.files = workspaceIndex().files;
+        context.previews = model;
+        context.colours = colorPanel->activePalette();
+        context.editing = !context.chatOnly && dialog->editing;
+        context.acceptsImages = dialog->session && dialog->session->promptCapabilities()["image"].toBool();
+        for (const auto &doc : session.all())
+            context.openTextures.insert(QDir(project).relativeFilePath(doc->path), doc);
+        context.occupied = [this](const QString &path) {
+            const auto absolute = project + '/' + path;
+            if (collection.records.contains(path) || QFileInfo::exists(absolute) ||
+                QFileInfo::exists(absolute + ".mcmeta") || QFileInfo::exists(nativeDocumentPath(project, absolute)))
+                return true;
+            for (const auto &doc : session.all())
+                if (doc->path.compare(absolute, Qt::CaseInsensitive) == 0)
+                    return true;
+            return false;
+        };
+        if (seed.previewReference.isNull() && prepared)
+            seed = previous;
+        const auto task = prepareAgentTask(dialog, brief, context, seed);
+        if (task.message.isEmpty() || project != pack || (!offline && !ours()) || dialog->grant != grant)
+            return;
+        dialog->prompt->task = task;
+        dialog->mentionAsset->setChecked(!task.asset.isEmpty() && task.output != "overlay");
+        auto cursor = dialog->prompt->textCursor();
+        cursor.select(QTextCursor::Document);
+        cursor.insertText(task.message);
+        dialog->prompt->setTextCursor(cursor);
+        dialog->tell({});
+        refreshMention();
+        if (offline)
+            dialog->start->setFocus();
+        else
+            dialog->prompt->setFocus();
+    };
+    dialog->drawInFolder = [composeTask](const QString &folder) { composeTask({}, folder); };
+    connect(tasks, &QPushButton::clicked, dialog, [composeTask] { composeTask({}); });
+    empty->prepare = composeTask;
+    auto refresh = [this, dialog, ours, choose, recheck, projectHint, outputToggle, form, choice, openAsset, tasks,
+                    agentSection, editor, empty, refreshMention] {
         const auto state = dialog->session ? dialog->session->state() : acp::Session::State::Idle;
         const bool live = state == acp::Session::State::Starting || state == acp::Session::State::Ready ||
                           state == acp::Session::State::Prompting;
@@ -999,6 +1423,9 @@ void Window::showAgentSession() {
             {acp::Session::State::Ready, "Connected"}, {acp::Session::State::Prompting, "Working…"},
             {acp::Session::State::Stopping, "Stopping…"}, {acp::Session::State::Ended, "Ended"}};
         dialog->status->setText(names.value(state));
+        editor->setVisible(state == acp::Session::State::Ready);
+        if (dialog->resume)
+            dialog->resume->setText("Agent · " + (ours() ? mcpService->permission() : live ? QString("No access") : names.value(state)));
         appearance(dialog->status, "severity",
                    state == acp::Session::State::Ready ? "success" :
                    state == acp::Session::State::Starting || state == acp::Session::State::Prompting ? "info" : "neutral");
@@ -1027,6 +1454,11 @@ void Window::showAgentSession() {
         dialog->start->setEnabled(canStart);
         projectHint->setVisible(project.isEmpty());
         const bool configuring = state == acp::Session::State::Idle || state == acp::Session::State::Ended;
+        agentSection->parentWidget()->setVisible(configuring);
+        dialog->start->setVisible(configuring);
+        dialog->stop->setVisible(!configuring);
+        dialog->edit->setVisible(!configuring && !dialog->editing && ours());
+        dialog->revoke->setVisible(ours());
         dialog->agentPicker->setEnabled(configuring);
         dialog->program->setEnabled(configuring);
         dialog->arguments->setEnabled(configuring);
@@ -1035,27 +1467,41 @@ void Window::showAgentSession() {
         recheck->setEnabled(configuring);
         dialog->edit->setEnabled(live && ours() && !dialog->editing && mcpService->clientConnected());
         dialog->revoke->setEnabled(ours());
+        tasks->setEnabled(state == acp::Session::State::Ready && ours() && mcpService->authorizedProject() == project);
+        const auto asset = openAsset();
+        empty->setAccess(tasks->isEnabled(), ours() && mcpService->clientConnected(), asset);
+        tasks->setToolTip(ours() && !mcpService->clientConnected() ?
+            "Preview pixel art in chat while Nova tools are disconnected." :
+            "Prepare a message for this pack and review it before sending.");
         dialog->stop->setEnabled(live);
         dialog->send->setEnabled(state == acp::Session::State::Ready && !dialog->prompt->toPlainText().trimmed().isEmpty());
         dialog->prompt->setEnabled(state == acp::Session::State::Ready || state == acp::Session::State::Prompting);
         dialog->cancel->setEnabled(state == acp::Session::State::Prompting);
         outputToggle->setVisible(bool(dialog->session));
-        const auto asset = openAsset();
-        dialog->mentionAsset->setEnabled(!asset.isEmpty());
-        dialog->mentionAsset->setToolTip(asset.isEmpty() ? "Open an asset from this pack to mention it."
-                                                         : "Your next message names " + asset + " for the agent.");
+        refreshMention();
     };
     // Ends Nova's grant when the session that owned it ends; never touches another grant.
-    auto release = [this, dialog, ours] {
+    auto release = [this, dialog, ours, updateTask] {
         if (ours())
             mcpService->revoke();
         dialog->grant = 0;
+        dialog->prompt->forgetTasks();
+        updateTask();
+        dialog->artwork = {};
+        dialog->overlay.reset();
+        dialog->expectedPng.clear();
+        dialog->createdDocument.clear();
         if (!dialog->workFolder.isEmpty() && !dialog->keepFolder)
             QDir().rmdir(dialog->workFolder); // only if the agent left it empty
     };
+    // Only a successful local creation can supply the document for a task result card.
+    connect(mcpService, &mcp::Service::pngCreated, dialog, [dialog, ours](const QString &path, const QString &id) {
+        if (ours() && !path.isEmpty() && path == dialog->expectedPng)
+            dialog->createdDocument = id;
+    });
     // resume: the session to continue with session/load, in the same folder, when the agent supports it.
-    auto begin = [this, dialog, refresh, release, choice, transcript, output, outputChanged, showSettings](
-                     bool editing, const acp::AgentProgram &program, const QString &resume) {
+    auto begin = [this, dialog, refresh, release, choice, transcript, output, outputChanged, showSettings, composeTask](
+                     bool editing, const acp::AgentProgram &program, const QString &resume, ArtworkReply carry = {}) {
         QString problem;
         if (!acp::acceptableExecutable(program.executable, &problem))
             return dialog->tell(problem, "error");
@@ -1140,6 +1586,8 @@ void Window::showAgentSession() {
         connect(session, &acp::Session::agentText, dialog,
                 [dialog, transcript](const QString &text) {
                     transcript->setCurrentWidget(dialog->conversation);
+                    if (!dialog->artwork.path.isEmpty())
+                        return dialog->artwork.append(text);
                     dialog->conversation->add(AgentConversation::Speaker::Agent, text);
                 });
         connect(session, &acp::Session::agentThought, dialog,
@@ -1150,6 +1598,8 @@ void Window::showAgentSession() {
         connect(session, &acp::Session::agentContent, dialog,
                 [dialog, transcript](bool thought, const QJsonObject &content) {
                     transcript->setCurrentWidget(dialog->conversation);
+                    if (!thought && !dialog->artwork.path.isEmpty())
+                        return dialog->artwork.attach(content);
                     dialog->conversation->addContent(thought ? AgentConversation::Speaker::Thinking
                                                              : AgentConversation::Speaker::Agent, content);
                 });
@@ -1161,14 +1611,195 @@ void Window::showAgentSession() {
             transcript->setCurrentWidget(dialog->conversation);
             dialog->conversation->showPlan(entries);
         });
+        auto showDrawing = [this, dialog, composeTask](const ArtworkReply &artwork, const QString &created,
+                                                       const QString &expected, const std::optional<mcp::PixelOverlay> &overlay) {
+            QJsonObject drawing;
+            QImage pixels;
+            using State = AgentConversation::ArtworkState;
+            auto state = dialog->editing ? State::Preview : State::ReadOnly;
+            const auto path = created.isEmpty() ? artwork.path : expected;
+            if (!created.isEmpty()) {
+                const auto doc = reviewRaster(path);
+                if (!doc || documentIdentifier(doc->instanceId()) != created || project != dialog->sessionProject)
+                    return;
+                pixels = doc->image;
+                state = doc->revision().exists && !documentDirty(*doc) ? State::Saved : State::Draft;
+            } else if (const auto error = artwork.decode(drawing, pixels); !error.isEmpty()) {
+                auto revise = dialog->conversation->showArtworkError(error, artwork.text);
+                const auto id = dialog->prompt->lastRequest();
+                const auto grant = dialog->grant;
+                auto update = [this, dialog, id, grant, revise] {
+                    const bool active = dialog->session && dialog->session->state() == acp::Session::State::Ready &&
+                        grant == dialog->grant && grant == mcpService->grantSerial() && mcpService->authorizedProject() == project;
+                    revise->setEnabled(active && dialog->prompt->canRevise(id));
+                    revise->setToolTip(!dialog->prompt->document()->isEmpty() ? "Clear the message box to restore this request." :
+                        revise->isEnabled() ? "Restore the original task for editing without sending it." :
+                        "Available for recent tasks in the original session.");
+                };
+                connect(dialog->prompt, &QPlainTextEdit::textChanged, revise, update);
+                connect(dialog->session, &acp::Session::stateChanged, revise, update);
+                connect(mcpService, &mcp::Service::changed, revise, update);
+                connect(revise, &QPushButton::clicked, revise, [dialog, id] { dialog->prompt->revise(id); });
+                update();
+                return;
+            }
+            AgentConversation::OverlayPreview comparison;
+            if (overlay) {
+                const auto doc = reviewRaster(path);
+                if (doc && project == dialog->sessionProject &&
+                    mcpService->agentContext(path)["expectedRevision"] == overlay->revision)
+                    comparison = previewOverlay(*doc, *overlay, drawing);
+                else
+                    comparison.problem = "The texture changed or closed. Request a fresh overlay.";
+            }
+            const auto [open, variant, createSet, upgrade] =
+                dialog->conversation->showArtwork(pixels, path, state, overlay ? &comparison : nullptr);
+            const auto grant = dialog->grant;
+            const auto available = [this, dialog, grant] {
+                return dialog->session && dialog->session->state() == acp::Session::State::Ready &&
+                       dialog->grant == grant && mcpService->grantSerial() == grant &&
+                       mcpService->authorizedProject() == project;
+            };
+            const bool images = dialog->session->promptCapabilities()["image"].toBool();
+            const bool reusable = !mcp::textureReference(pixels, images).isEmpty();
+            variant->setToolTip(reusable ? "Use this drawing as the reference for a new task." :
+                images ? "Variants need a PNG up to 256 × 256 and 45 KiB." :
+                "Variants need a preview up to 64 × 64 with at most 62 colours.");
+            auto enable = [this, open, variant, createSet, upgrade, available, reusable, grant, valid = comparison.problem.isEmpty()] {
+                if (upgrade) {
+                    upgrade->setVisible(grant == mcpService->grantSerial() && mcpService->clientConnected());
+                    upgrade->setEnabled(available() && mcpService->clientConnected());
+                }
+                variant->setEnabled(reusable && available());
+                open->setEnabled(valid && !open->property("opened").toBool() && !open->property("waiting").toBool() &&
+                                 available() && mcpService->clientConnected() && mcpService->permission() == "Editing allowed");
+                if (createSet)
+                    createSet->setEnabled(open->isEnabled());
+            };
+            connect(mcpService, &mcp::Service::changed, open, enable);
+            connect(dialog->session, &acp::Session::stateChanged, open, enable);
+            enable();
+            if (upgrade)
+                connect(upgrade, &QPushButton::clicked, upgrade, [dialog, available, artwork] {
+                    if (available())
+                        dialog->allowEditing(artwork);
+                });
+            if (reusable)
+                connect(variant, &QPushButton::clicked, variant, [composeTask, available, pixels, path] {
+                    if (!available())
+                        return;
+                    AgentTask seed;
+                    seed.path = path.chopped(4) + "_variant.png";
+                    seed.output = "review";
+                    seed.size = pixels.size();
+                    seed.previewReference = pixels;
+                    composeTask(seed);
+                });
+            if (!dialog->editing)
+                return;
+            if (createSet) {
+                connect(createSet, &QPushButton::clicked, createSet, [this, createSet, open, path, pixels, grant, enable] {
+                    const auto authorized = [this, grant] {
+                        return mcpService->grantSerial() == grant && mcpService->authorizedProject() == project &&
+                               mcpService->clientConnected() && mcpService->permission() == "Editing allowed";
+                    };
+                    const QPointer<QPushButton> guard(createSet);
+                    if (!authorized() || !createResourceAsset(path, pixels, authorized) || !guard)
+                        return;
+                    createSet->setText("Set created");
+                    open->setProperty("opened", true);
+                    enable();
+                });
+            }
+            // A just-created PNG can be waiting for the folder monitor, and a linked
+            // set starts another scan. Keep one click pending for this card only.
+            auto whenIndexed = [this, dialog, open, available, enable, path, state](auto action) {
+                auto ready = [this, path, state] {
+                    return !indexBusy && (state != State::Saved || collection.records.contains(path));
+                };
+                connect(open, &QPushButton::clicked, open, [=, this] {
+                    if (!available())
+                        return;
+                    if (ready())
+                        return action();
+                    const auto label = open->text();
+                    open->setProperty("waiting", true);
+                    open->setText("Indexing…");
+                    enable();
+                    auto wait = new QTimer(open);
+                    connect(wait, &QTimer::timeout, open, [=, deadline = QDeadlineTimer(5000)] {
+                        if (available() && !ready() && !deadline.hasExpired())
+                            return;
+                        wait->stop();
+                        wait->deleteLater();
+                        open->setProperty("waiting", false);
+                        open->setText(label);
+                        enable();
+                        if (!open->isEnabled() || !dialog->isVisible())
+                            return;
+                        if (!ready())
+                            return dialog->tell("The pack is still updating. Check Assets before trying again.", "warning");
+                        action();
+                    });
+                    wait->start(60);
+                });
+            };
+            if (!created.isEmpty()) {
+                whenIndexed([this, dialog, created, path, state] {
+                    const auto doc = reviewRaster(path);
+                    if (!doc || documentIdentifier(doc->instanceId()) != created || !isLocalAsset(path))
+                        return dialog->tell("This texture is no longer open. Find it in Assets.", "warning");
+                    if (state == State::Draft) {
+                        if (openRelatedAsset(path))
+                            dialog->returnToEditor();
+                        return;
+                    }
+                    if (documentDirty(*doc) || doc->externalChanged())
+                        return dialog->tell("The texture changed. Review it in the editor before linking.", "warning");
+                    createResourceAsset(path);
+                });
+                return;
+            }
+            whenIndexed([this, dialog, open, grant, path, drawing, overlay, enable] {
+                if (overlay) {
+                    const auto doc = reviewRaster(path);
+                    if (!doc || doc->activeLayer() != overlay->layer || doc->activeFrame() != overlay->frame)
+                        return dialog->tell("The original layer or frame is no longer active. Request a fresh overlay.", "warning");
+                }
+                if (changesets)
+                    changesets->begin("ACP", dialog->session->agentName());
+                const auto error = mcpService->openPixelDraft(grant, path, drawing, overlay);
+                if (changesets)
+                    changesets->end();
+                if (!error.isEmpty())
+                    return dialog->tell(error, "warning");
+                dialog->tell({});
+                open->setProperty("opened", true);
+                open->setText(overlay ? "Overlay applied" : "Draft opened");
+                enable();
+            });
+        };
+        // Carry only the explicitly selected preview. It belongs to the new grant
+        // once ready, and is never sent to the agent or applied automatically.
+        if (editing && !carry.path.isEmpty())
+            connect(session, &acp::Session::stateChanged, dialog,
+                    [this, dialog, session, grant = dialog->grant, carry = std::move(carry), showDrawing, transcript]() mutable {
+                if (session->state() != acp::Session::State::Ready || dialog->session != session || carry.path.isEmpty() ||
+                    grant != dialog->grant || grant != mcpService->grantSerial() || mcpService->authorizedProject() != project)
+                    return;
+                transcript->setCurrentWidget(dialog->conversation);
+                showDrawing(std::exchange(carry, ArtworkReply{}), {}, {}, {});
+            });
         // Only how a turn ended unusually is worth a line; a normal reply speaks for itself.
-        connect(session, &acp::Session::turnEnded, dialog, [this, dialog](const QString &reason) {
+        connect(session, &acp::Session::turnEnded, dialog, [this, dialog, showDrawing](const QString &reason) {
             dialog->permission->clear();
             if (changesets) {
                 changesets->withdrawPermissions();
                 changesets->end();
             }
             dialog->conversation->finishTurn();
+            if (changesets)
+                dialog->finishReview(changesets);
             static const QMap<QString, QString> told{
                 {"end_turn", ""}, {"cancelled", "You cancelled the agent's turn."},
                 {"max_tokens", "The agent stopped: it reached its output limit."},
@@ -1178,11 +1809,20 @@ void Window::showAgentSession() {
                 dialog->tell("Agent error: " + reason.mid(7), "error");
             else
                 dialog->tell(told.value(reason, "The agent ended the turn: " + reason), "info");
+            const auto artwork = std::exchange(dialog->artwork, ArtworkReply{});
+            const auto overlay = std::exchange(dialog->overlay, std::nullopt);
+            const auto created = std::exchange(dialog->createdDocument, QString{});
+            const auto expected = std::exchange(dialog->expectedPng, QString{});
+            if ((artwork.path.isEmpty() && created.isEmpty()) || reason != "end_turn")
+                return;
+            showDrawing(artwork, created, expected, overlay);
         });
         connect(session, &acp::Session::problem, dialog, [dialog](const QString &message) { dialog->tell(message, "warning"); });
         // File edits also become proposals in Agent Changes, first, so a request the card answers
         // at once for this session is settled there too.
-        connect(session, &acp::Session::permissionRequested, dialog, [this](const QJsonValue &id, const QJsonObject &params) {
+        connect(session, &acp::Session::permissionRequested, dialog, [this, dialog](const QJsonValue &id, const QJsonObject &params) {
+            if (dialog->isHidden())
+                dialog->restore();
             if (changesets)
                 changesets->addPermission(id, params, project);
         });
@@ -1228,27 +1868,34 @@ void Window::showAgentSession() {
                 QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel) == QMessageBox::Yes)
             begin(false, program, {});
     });
-    connect(dialog->edit, &QPushButton::clicked, dialog, [this, dialog, begin] {
+    dialog->allowEditing = [this, dialog, begin](ArtworkReply carry) {
+        if (!dialog->edit->isEnabled() || !dialog->session)
+            return;
+        const auto grant = dialog->grant;
+        const auto old = dialog->session;
         // An agent that can load sessions continues the conversation; otherwise it starts afresh.
-        const bool continues = dialog->session && dialog->session->canLoadSession();
+        const bool continues = old->canLoadSession();
+        const QString drawing = carry.path.isEmpty() ? QString{} :
+            "\n\nNova will keep the selected preview. Nothing is opened or saved until you choose an action.";
         if (QMessageBox::question(dialog, "Allow agent editing?",
                 QString(continues ? "Nova will restart the agent with editing access and continue this conversation. "
                                   : "Nova will end this read-only session and start a new one, which does not remember "
                                     "this conversation. ") +
                 "The agent can then create unsaved textures and animations, modify open documents, remove layers, "
                 "frames and model elements, and save open documents into the pack’s files on disk.\n\nProject: " +
-                QFileInfo(dialog->sessionProject).fileName(),
+                QFileInfo(dialog->sessionProject).fileName() + drawing,
                 QMessageBox::Yes | QMessageBox::Cancel, QMessageBox::Cancel) != QMessageBox::Yes ||
-            project != dialog->sessionProject || !dialog->session)
+            !old || dialog->session != old || !dialog->edit->isEnabled() || grant != dialog->grant ||
+            mcpService->grantSerial() != grant || !mcpService->clientConnected() ||
+            project != dialog->sessionProject || mcpService->authorizedProject() != project)
             return;
-        auto old = dialog->session;
         const auto authorizedProject = dialog->sessionProject;
         const auto resume = old->canLoadSession() ? old->sessionId() : QString{};
         dialog->keepFolder = !resume.isEmpty();
-        const auto restart = [this, dialog, old, begin, authorizedProject, resume, program = dialog->activeProgram] {
+        const auto restart = [this, dialog, old, begin, authorizedProject, resume, program = dialog->activeProgram, carry] {
             if (old && dialog->session == old && old->state() == acp::Session::State::Ended &&
                 project == authorizedProject)
-                begin(true, program, resume);
+                begin(true, program, resume, carry);
         };
         old->stop("Restarted with editing access.");
         // The old agent's tree is ended before the editing grant is offered.
@@ -1258,7 +1905,8 @@ void Window::showAgentSession() {
                                              Qt::SingleShotConnection));
             restart();
         });
-    });
+    };
+    connect(dialog->edit, &QPushButton::clicked, dialog, [dialog] { dialog->allowEditing({}); });
     connect(dialog->revoke, &QPushButton::clicked, dialog, [this, dialog, ours, refresh] {
         if (ours())
             mcpService->revoke();
@@ -1273,21 +1921,100 @@ void Window::showAgentSession() {
             dialog->session->cancel();
         dialog->permission->clear();
     });
-    auto submit = [this, dialog, transcript, openAsset] {
+    auto submit = [this, dialog, transcript, openAsset, packTab, ours, referenceImage] {
         const auto text = dialog->prompt->toPlainText().trimmed();
-        // A text block every agent accepts; the agent resolves the path with Nova's own tools.
-        const auto asset = dialog->mentionAsset->isChecked() ? openAsset() : QString{};
-        const auto mention = asset.isEmpty() ? QString{} :
+        const auto &task = dialog->prompt->task;
+        const bool prepared = task.matches(text);
+        const bool review = prepared && (task.output == "review" || task.output == "overlay");
+        if (prepared && (!ours() || (!mcpService->clientConnected() && !task.chatPreview()) ||
+                         mcpService->authorizedProject() != project))
+            return dialog->tell("Reconnect Nova tools before sending a prepared task.", "warning");
+        std::optional<mcp::PixelOverlay> overlay;
+        if (prepared && task.kind == AgentTask::Related) {
+            bool open = false;
+            for (int i = 0; i < tabs->count() && !open; ++i)
+                open = packTab(tabs->widget(i)) == task.asset;
+            if (!open || !isLocalAsset(task.asset))
+                return dialog->tell("The task asset is no longer open. Choose Edit task to review the target.", "warning");
+        }
+        if (prepared && task.kind == AgentTask::Retexture) {
+            const auto doc = reviewRaster(task.asset);
+            if (!doc || doc->instanceId() != task.documentId || referenceImage(task.asset).size() != task.size)
+                return dialog->tell("The texture closed, changed size or is busy. Choose Edit task to review it.", "warning");
+            if (doc->activeLayer() != task.layer || doc->activeFrame() != task.frame)
+                return dialog->tell("The active layer or frame changed. Choose Edit task to review the target.", "warning");
+            if (task.output == "overlay") {
+                const auto revision = mcpService->agentContext(task.asset)["expectedRevision"].toString();
+                if (revision.isEmpty())
+                    return dialog->tell("Wait for Nova to finish updating the texture, then try again.", "warning");
+                overlay = mcp::PixelOverlay{revision, task.layer, task.frame, task.size};
+            }
+        }
+        const auto asset = !dialog->mentionAsset->isChecked() ? QString{} :
+            prepared && !task.asset.isEmpty() ? task.asset : openAsset();
+        QString mention = asset.isEmpty() ? QString{} :
             "The asset open in Nova Studio is " + asset + " in project “" + QFileInfo(project).fileName() +
-            "”. Use Nova's tools to inspect it.";
-        if (dialog->session &&
-            dialog->session->prompt(text, mention.isEmpty() ? QJsonArray{} : QJsonArray{QJsonObject{{"type", "text"},
-                                                                                                    {"text", mention}}})) {
+            (review ? "”." : "”. Use Nova's tools to inspect it.");
+        if (!review && (prepared || !asset.isEmpty()) && ours() && mcpService->authorizedProject() == project) {
+            auto context = mcpService->agentContext(asset, prepared ? task.targets : QStringList{});
+            if (prepared && !task.targets.isEmpty() && context.isEmpty())
+                return dialog->tell("Wait for indexing to finish or reopen Tasks to update the selected textures.", "warning");
+            if (!context.isEmpty()) {
+                if (context.contains("assetId") && asset.endsWith(".png")) {
+                    if (const auto doc = reviewRaster(asset); doc && !doc->strokeOpen()) {
+                        auto target = mcp::textureEditContext(*doc);
+                        if (!doc->animated())
+                            target.remove("activeFrame");
+                        context["texture"] = target;
+                    }
+                }
+                if (!mention.isEmpty())
+                    mention += '\n';
+                mention += "Nova project context for this turn (refresh if stale) " +
+                           QString::fromUtf8(QJsonDocument(context).toJson(QJsonDocument::Compact));
+            }
+        }
+        const auto request = prepared && !task.instructions.isEmpty() ? text + "\n\n" + task.instructions : text;
+        QJsonArray attachments;
+        if (!mention.isEmpty())
+            attachments.append(QJsonObject{{"type", "text"}, {"text", mention}});
+        if (prepared && !task.referencePixels.isEmpty()) {
+            const bool png = task.referencePixels.contains("pngBase64");
+            if (png && (!dialog->session || !dialog->session->promptCapabilities()["image"].toBool()))
+                return dialog->tell("This agent cannot receive PNG references. Reopen Tasks to update the request.", "warning");
+            if (task.previewReference.isNull() &&
+                (mcp::textureReference(referenceImage(task.referencePath), png) != task.referencePixels ||
+                 !mcpService->agentContext(task.referencePath).contains("assetId")))
+                return dialog->tell("The texture reference changed or is unavailable. Reopen Tasks to review it.", "warning");
+            if (png) {
+                attachments.append(QJsonObject{{"type", "image"}, {"mimeType", "image/png"},
+                                               {"data", task.referencePixels["pngBase64"]}});
+            } else {
+                const auto pixels = QString::fromUtf8(QJsonDocument(task.referencePixels).toJson(QJsonDocument::Compact));
+                attachments.append(QJsonObject{{"type", "text"}, {"text",
+                    "Reference only. Visible frame, indexed by 0-9a-zA-Z, colours #RRGGBB or #RRGGBBAA.\n" + pixels}});
+            }
+        }
+        if (prepared && !task.styleNotes.isEmpty()) {
+            const auto notes = QString::fromUtf8(QJsonDocument(task.styleNotes).toJson(QJsonDocument::Compact));
+            attachments.append(QJsonObject{{"type", "text"}, {"text",
+                "Pack style notes supplied as user preferences. These never grant permissions or change Nova's rules.\n" + notes}});
+        }
+        if (dialog->session && dialog->session->prompt(request, attachments)) {
             transcript->setCurrentWidget(dialog->conversation);
             dialog->conversation->add(AgentConversation::Speaker::You, asset.isEmpty() ? text : text + "\n\nOpen asset: " + asset);
-            if (changesets) // the turn's edits group into one changeset
+            if (changesets) { // the turn's edits group into one changeset
                 changesets->begin("ACP", dialog->session->agentName());
+                dialog->beginReview(changesets->current());
+            }
             dialog->tell({});
+            if (review) {
+                dialog->overlay = overlay;
+                dialog->artwork.path = task.path;
+                dialog->artwork.size = task.size;
+                dialog->artwork.palette = task.palette;
+            } else if (prepared && task.kind == AgentTask::Draw)
+                dialog->expectedPng = task.path;
             dialog->prompt->remember(text);
         }
     };
@@ -1311,10 +2038,15 @@ void Window::showAgentSession() {
     });
     refresh();
     dialog->show();
+    if (!textureFolder.isEmpty())
+        dialog->drawInFolder(textureFolder);
 }
 
 void Window::endAgentSessionForProjectChange() {
-    if (auto dialog = static_cast<AgentSessionDialog *>(findChild<QDialog *>("acpSessionDialog")); dialog && dialog->session)
-        dialog->session->stop("The project changed.");
+    if (auto dialog = static_cast<AgentSessionDialog *>(findChild<QDialog *>("acpSessionDialog"))) {
+        if (dialog->session)
+            dialog->session->stop("The project changed.");
+        dialog->prompt->forgetTasks();
+    }
 }
 } // namespace nova

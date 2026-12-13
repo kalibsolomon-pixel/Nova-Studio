@@ -274,7 +274,20 @@ class C8WorkspaceTest : public QObject {
         QCOMPARE(dialog.nativeDryRun().invalid, 1); // plain PNG has no native document
         auto results = dialog.findChild<QTreeWidget *>("batchResults");
         QVERIFY(results->topLevelItem(0)->text(2).contains("Glaze"));
+        auto issues = dialog.findChild<QCheckBox *>("batchIssuesOnly");
+        QVERIFY(issues && issues->isVisible());
+        issues->click();
+        QVERIFY(results->topLevelItem(0)->isHidden());
+        QVERIFY(!results->topLevelItem(1)->isHidden());
+        QCOMPARE(dialog.nativeDryRun().ready, 1);
         QCOMPARE(Revision::read(nvdoc).hash, original); // dry run writes nothing
+        dialog.setScope(batch::Scope::Selected, rel);
+        QVERIFY(!issues->isChecked() && !issues->isVisible());
+        QVERIFY(dialog.nativeDryRun().items.empty());
+        dialog.findChild<QPushButton *>("batchPreview")->click();
+        QCOMPARE(dialog.nativeDryRun().items.size(), 1);
+        dialog.setScope(batch::Scope::Folder, context.directory);
+        QVERIFY(dialog.runDryRun());
         dialog.findChild<QPushButton *>("batchPreview")->click();
         QTest::qWait(50);
         evidence(&dialog, "native-batch-dry-run");

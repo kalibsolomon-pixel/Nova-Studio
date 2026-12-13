@@ -27,7 +27,8 @@ std::shared_ptr<Document> DocumentSession::newRaster(const QString &path, const 
                                                      const QString &layerName, int frames, int ticks,
                                                      bool interpolate, QString *error) {
     auto doc = std::make_shared<Document>(QString{}, pixels);
-    if (doc->image.isNull() || path.isEmpty() || QFileInfo::exists(path) || frames < 0 || frames > 15 ||
+    if (doc->image.isNull() || path.isEmpty() || QFileInfo::exists(path) || frames < 0 ||
+        frames > doc->frameLimits().sourceFrames ||
         layerName.trimmed().isEmpty() || layerName.size() > 128 || ticks < 1) {
         if (error)
             *error = "The raster initialization parameters or destination are invalid.";

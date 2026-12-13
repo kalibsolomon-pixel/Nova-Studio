@@ -3,20 +3,69 @@
 #include "changeset.h"
 #include "workspace_layout.h"
 #include "service.h"
+#include "agent_tasks.h"
 #include "branding.h"
 #include "fabric_testing.h"
 #include "modelpanel.h"
 #include "panels.h"
 #include "project.h"
 #include "projectdialogs.h"
+#include "resourcetools.h"
+#include "search.h"
 #include "animation_export.h"
 #include "theme.h"
 #include "timeline.h"
 #include <QFutureWatcher>
 #include <QtConcurrent>
 #include <QtWidgets>
+#include <algorithm>
 namespace nova {
 namespace {
+// Walk the filtered view in display order. Only visit the branches between
+// two hits, so a broad search doesn't build another list of every file.
+QModelIndex adjacentMatch(const QAbstractItemModel *model, QModelIndex current = {}, int step = 1) {
+    if (step < 0 || !model->rowCount(current)) {
+        while (current.isValid()) {
+            const auto sibling = current.siblingAtRow(current.row() + step);
+            if (sibling.isValid()) {
+                current = sibling;
+                break;
+            }
+            current = current.parent();
+        }
+    }
+    while (const auto count = model->rowCount(current))
+        current = model->index(step > 0 ? 0 : count - 1, 0, current);
+    return current;
+}
+
+QAction *linkTextureAction(QMenu &menu, const QString &path, const Index &pack) {
+    if (!pack.records.contains(path) || mc::Location::fromAsset(path, "textures").isEmpty())
+        return nullptr;
+    auto action = menu.addAction("Create Set from Texture…");
+    action->setObjectName("linkSelectedTexture");
+    action->setStatusTip("Create a block or item model and its definition using this texture.");
+    return action;
+}
+
+void addPathActions(QMenu &menu, QStatusBar *status, const QString &path, bool folder = false) {
+    auto copy = [&](const QString &label, const QString &value) {
+        auto action = menu.addAction(label, status, [status, value] {
+            QApplication::clipboard()->setText(value);
+            status->showMessage("Copied " + value, 3000);
+        });
+        action->setStatusTip(value);
+        return action;
+    };
+    const bool absolute = QDir::isAbsolutePath(path);
+    copy(absolute ? "Copy full path" : "Copy relative path", path);
+    if (!folder && !absolute) {
+        const auto id = minecraftIdFor(path);
+        if (!id.isEmpty())
+            copy("Copy Minecraft ID", id)->setObjectName("copyMinecraftId");
+    }
+}
+
 // Long asset names shorten their stem and keep the whole extension chain, so siblings
 // such as "material_a.png" and "material_a.png.mcmeta" stay distinguishable.
 class AssetNameDelegate : public QStyledItemDelegate {
@@ -54,35 +103,6 @@ class ModelTab : public QWidget {
     int face = -1;
 };
 
-class RecentPackDelegate final : public QStyledItemDelegate {
-  public:
-    using QStyledItemDelegate::QStyledItemDelegate;
-    void paint(QPainter *p, const QStyleOptionViewItem &option, const QModelIndex &index) const override {
-        const auto &t = ui::current();
-        const bool selected = option.state & QStyle::State_Selected;
-        const bool hover = option.state & QStyle::State_MouseOver;
-        const auto rect = option.rect.adjusted(0, ui::SpaceXS, 0, -ui::SpaceXS);
-        p->save();
-        p->setRenderHint(QPainter::Antialiasing);
-        p->setBrush(selected ? t.accentMuted : hover ? t.raised : t.window);
-        p->setPen(option.state & QStyle::State_HasFocus ? QPen(t.accent) : QPen(Qt::NoPen));
-        p->drawRoundedRect(QRectF(rect).adjusted(1, 1, -1, -1), ui::RadiusS, ui::RadiusS);
-        const int icon = ui::IconSize;
-        ui::lineIcon("folder").paint(p, QRect(rect.left() + ui::SpaceXL, rect.center().y() - icon / 2, icon, icon));
-        const auto text = rect.adjusted(ui::SpaceXL + icon + ui::SpaceXL, ui::SpaceL, -ui::SpaceXL, -ui::SpaceL);
-        const int line = QFontMetrics(option.font).lineSpacing();
-        p->setFont(ui::font(ui::Type::Strong));
-        p->setPen(t.text);
-        p->drawText(text.adjusted(0, 0, 0, -(text.height() - line)), Qt::AlignVCenter,
-                    QFontMetrics(p->font()).elidedText(index.data(Qt::UserRole + 1).toString(), Qt::ElideRight, text.width()));
-        p->setFont(option.font);
-        p->setPen(t.muted);
-        p->drawText(text.adjusted(0, line + ui::SpaceXS, 0, 0), Qt::AlignVCenter,
-                    QFontMetrics(option.font).elidedText(index.data(Qt::UserRole + 2).toString(), Qt::ElideMiddle,
-                                                        text.width()));
-        p->restore();
-    }
-};
 class EditorTabs : public QTabWidget {
     QScrollArea *welcome;
     QLabel *logo = nullptr;
@@ -92,33 +112,19 @@ class EditorTabs : public QTabWidget {
     QWidget *recentSection = nullptr;
     QMenu *recentMenu = nullptr;
     QListWidget *recentPacks = nullptr;
-    QLabel *noRecent = nullptr;
-    QPushButton *allRecent = nullptr;
+    QPushButton *gettingStarted = nullptr;
     bool recentRefreshQueued = false;
     void rebuildRecent() {
         recentRefreshQueued = false;
         recentPacks->clear();
         for (auto action : recentMenu->actions()) {
-            if (action->isSeparator() || recentPacks->count() == 4)
-                continue;
-            const auto path = action->text();
-            const auto name = QFileInfo(path).fileName();
-            // The home folder reads as "~", so the part of the path that differs stays visible.
-            auto shown = QDir::toNativeSeparators(path);
-            const auto home = QDir::toNativeSeparators(QDir::homePath());
-            if (shown.startsWith(home + QDir::separator(), Qt::CaseInsensitive))
-                shown = '~' + shown.mid(home.size());
-            auto item = new QListWidgetItem(name + '\n' + shown, recentPacks);
-            item->setData(Qt::UserRole, path);
-            item->setData(Qt::UserRole + 1, name);
-            item->setData(Qt::UserRole + 2, shown);
-            item->setToolTip("Open pack: " + QDir::toNativeSeparators(path));
-            item->setSizeHint({0, 2 * recentPacks->fontMetrics().lineSpacing() + 2 * ui::SpaceL + 2 * ui::SpaceXS});
+            const auto path = action->property("recentPackPath").toString();
+            if (!path.isEmpty() && recentPacks->count() < 4)
+                addRecentPack(recentPacks, path);
         }
         const int count = recentPacks->count();
-        recentPacks->setVisible(count > 0);
-        noRecent->setVisible(count == 0);
-        allRecent->setEnabled(count > 0);
+        recentSection->setVisible(count > 0);
+        gettingStarted->setVisible(count == 0);
         recentPacks->setFixedHeight(count * (2 * recentPacks->fontMetrics().lineSpacing() + 2 * ui::SpaceL + 2 * ui::SpaceXS));
     }
     void resizeEvent(QResizeEvent *event) override {
@@ -154,6 +160,13 @@ class EditorTabs : public QTabWidget {
                 if (tabBar()->tabButton(i, QTabBar::RightSide) == close)
                     emit tabCloseRequested(i);
         });
+        if (titlesChanged)
+            titlesChanged();
+    }
+    void tabRemoved(int index) override {
+        QTabWidget::tabRemoved(index);
+        if (titlesChanged)
+            titlesChanged();
     }
     bool eventFilter(QObject *object, QEvent *event) override {
         if (object == recentMenu && (event->type() == QEvent::ActionAdded || event->type() == QEvent::ActionRemoved ||
@@ -175,7 +188,8 @@ class EditorTabs : public QTabWidget {
     }
 
   public:
-    EditorTabs(QAction *create, QAction *open, QAction *folder, QMenu *recent) {
+    std::function<void()> titlesChanged;
+    EditorTabs(QAction *create, QAction *open, QAction *manage, QMenu *recent) {
         tabBar()->setObjectName("documentTabs");
         tabBar()->installEventFilter(this);
         tabBar()->setElideMode(Qt::ElideMiddle);
@@ -211,7 +225,6 @@ class EditorTabs : public QTabWidget {
         caption->setWordWrap(true);
         layout->addWidget(caption);
         layout->addSpacing(ui::Space3XL);
-        Q_UNUSED(folder);
         auto actions = welcomeActions = new QBoxLayout(QBoxLayout::LeftToRight);
         actions->setSpacing(ui::SpaceL);
         actions->addStretch();
@@ -240,29 +253,28 @@ class EditorTabs : public QTabWidget {
         recentTitle->setFont(ui::font(ui::Type::Strong));
         recentHeader->addWidget(recentTitle);
         recentHeader->addStretch();
-        allRecent = new QPushButton("View all");
+        auto allRecent = new QPushButton("View all…");
         allRecent->setProperty("role", "link");
-        allRecent->setMenu(recent);
+        allRecent->setToolTip("Open, locate or remove recent packs");
+        connect(allRecent, &QPushButton::clicked, manage, &QAction::trigger);
         allRecent->setObjectName("welcomeRecent");
         recentHeader->addWidget(allRecent);
         recentLayout->addLayout(recentHeader);
-        recentPacks = new QListWidget;
+        recentPacks = recentPackList();
         recentPacks->setObjectName("welcomeRecentPacks");
-        recentPacks->setAccessibleName("Recent packs");
-        recentPacks->setFrameShape(QFrame::NoFrame);
-        recentPacks->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
         recentPacks->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-        recentPacks->setMouseTracking(true);
-        recentPacks->setItemDelegate(new RecentPackDelegate(recentPacks));
         recentLayout->addWidget(recentPacks);
-        noRecent = ui::hint("No recent packs yet.");
-        recentLayout->addWidget(noRecent);
         layout->addWidget(recentSection, 0, Qt::AlignHCenter);
+        gettingStarted = new QPushButton("Getting started");
+        gettingStarted->setObjectName("welcomeGettingStarted");
+        gettingStarted->setProperty("role", "link");
+        gettingStarted->setToolTip("Learn how to create, edit and check a pack (F1)");
+        layout->addWidget(gettingStarted, 0, Qt::AlignHCenter);
         recentMenu = recent;
         recent->installEventFilter(this);
         connect(recentPacks, &QListWidget::itemActivated, this, [this](QListWidgetItem *item) {
             for (auto action : recentMenu->actions())
-                if (action->text() == item->data(Qt::UserRole).toString()) {
+                if (action->property("recentPackPath") == item->data(Qt::UserRole)) {
                     action->trigger();
                     break;
                 }
@@ -301,9 +313,36 @@ class EditorTabs : public QTabWidget {
                 [this] { welcome->setVisible(count() == 0); });
     }
 };
-// Tabs prioritise the filename. Export state stays in the Inspector and tooltip.
-QString documentTabText(const Document &doc, bool dirty) {
-    return QFileInfo(doc.path).fileName() + (dirty ? "  ●" : "");
+// Only duplicate filenames need context. Trim shared folders at both ends,
+// so two matching texture paths in different namespaces just show the namespace.
+QStringList distinctFolders(const QStringList &paths) {
+    if (paths.isEmpty())
+        return {};
+    QList<QStringList> folders;
+    for (const auto &path : paths)
+        folders.append(QFileInfo(path).path().split('/'));
+    for (bool front : {true, false}) {
+        const auto end = [front](const QStringList &parts) -> const QString & {
+            return front ? parts.first() : parts.last();
+        };
+        while (std::all_of(folders.cbegin(), folders.cend(), [&](const QStringList &parts) {
+            return parts.size() > 1 && end(parts) == end(folders.first());
+        })) {
+            for (auto &parts : folders)
+                parts.removeAt(front ? 0 : parts.size() - 1);
+        }
+    }
+    QStringList result;
+    for (const auto &parts : std::as_const(folders))
+        result << parts.join('/');
+    return result;
+}
+QString documentTabText(QWidget *page, const QString &path, bool dirty) {
+    auto title = QFileInfo(path).fileName();
+    const auto folder = page->property("tabFolder").toString();
+    if (!folder.isEmpty())
+        title += " · " + folder;
+    return title.replace('&', "&&") + (dirty ? "  ●" : "");
 }
 } // namespace
 
@@ -361,7 +400,7 @@ Window::Window(QString p, QString output, QElapsedTimer time)
             const auto &doc = canvas->document;
             if (canvas == current() || doc->id() != id)
                 continue;
-            tabs->setTabText(i, documentTabText(*doc, documentDirty(*doc)));
+            tabs->setTabText(i, documentTabText(canvas, doc->path, tabDirty(canvas)));
             canvas->update();
         }
     });
@@ -412,11 +451,15 @@ Window::Window(QString p, QString output, QElapsedTimer time)
     auto newPack = file->addAction("New Resource Pack…", QKeySequence("Ctrl+N"));
     newPack->setObjectName("newProjectCommand");
     connect(newPack, &QAction::triggered, this, [this] {
-        auto path = newProjectDialog(this);
-        if (!path.isEmpty()) {
-            pathText->setText(path);
+        const auto pack = newProjectDialog(this);
+        if (pack.path.isEmpty())
+            return;
+        if (pack.open) {
+            pathText->setText(pack.path);
             emit pathText->returnPressed();
         }
+        if (!pack.open || project != QDir(pack.path).canonicalPath())
+            statusBar()->showMessage("Created pack in " + QDir::toNativeSeparators(pack.path), 8000);
     });
     auto openPack = file->addAction("Open Resource Pack…");
     connect(openPack, &QAction::triggered, this, [this] {
@@ -498,6 +541,10 @@ Window::Window(QString p, QString output, QElapsedTimer time)
             mcpService->projectChanged();
         endAgentSessionForProjectChange();
         project.clear();
+        closedTabs.clear();
+        updateClosedTabs();
+        if (resourceTools)
+            resourceTools->projectChanged();
         if (changesets)
             changesets->clear();
         if (fabricTest)
@@ -514,8 +561,12 @@ Window::Window(QString p, QString output, QElapsedTimer time)
         collection = {};
         ++collectionSerial;
         resetBaselineState();
-        nav = {};
+        beforeAssetSearch.reset();
+        nav = Navigation{.reverse = nav.reverse};
         model->setIndex(collection, {});
+        search->clear();
+        categories->setCurrentIndex(0);
+        setMode(false);
         cube->setDocument({});
         refresh();
         setWindowTitle("Nova Studio · No project");
@@ -557,27 +608,27 @@ Window::Window(QString p, QString output, QElapsedTimer time)
     auto updatePng = file->addAction("Update Minecraft PNG", QKeySequence("Ctrl+Alt+E"));
     updatePng->setObjectName("exportPngCommand");
     connect(updatePng, &QAction::triggered, this, [this] { action("exportPng"); });
-    auto recent = file->addMenu("Recent Projects");
-    recentMenu = recent;
-    for (const auto &path : preferences.recentProjects) {
-        auto a = recent->addAction(path);
-        a->setProperty("recentPackPath", path);
-        connect(a, &QAction::triggered, this, [this, path] {
-            pathText->setText(path);
-            emit pathText->returnPressed();
-        });
-    }
-    recent->setEnabled(!preferences.recentProjects.isEmpty());
+    recentMenu = file->addMenu("Recent Projects");
+    manageRecentAction = new QAction("Manage Recent Packs…", this);
+    manageRecentAction->setObjectName("manageRecentPacks");
+    connect(manageRecentAction, &QAction::triggered, this, [this] { manageRecent(); });
+    updateRecent();
     auto review = file->addAction("Review External Change…");
     review->setObjectName("reviewConflictCommand");
     connect(review, &QAction::triggered, this, &Window::conflictDialog);
     auto closeTab = file->addAction("Close Document");
     closeTab->setObjectName("closeDocumentCommand");
+    closeTab->setEnabled(false);
     closeTab->setShortcuts({QKeySequence("Ctrl+W"), QKeySequence("Ctrl+F4")});
     connect(closeTab, &QAction::triggered, this, [this] {
         if (tabs->currentWidget())
             emit tabs->tabCloseRequested(tabs->currentIndex());
     });
+    reopenTabAction = file->addAction("Reopen Closed Tab");
+    reopenTabAction->setObjectName("reopenClosedTab");
+    reopenTabAction->setShortcut(QKeySequence("Ctrl+Shift+T"));
+    reopenTabAction->setEnabled(false);
+    connect(reopenTabAction, &QAction::triggered, this, &Window::reopenClosedTab);
     auto quit = file->addAction("Exit");
     quit->setObjectName("exitCommand");
     quit->setShortcut(QKeySequence("Alt+F4"));
@@ -589,9 +640,9 @@ Window::Window(QString p, QString output, QElapsedTimer time)
             delete a;
     }
     for (QAction *a : std::initializer_list<QAction *>{
-             newPack, openPack, recent->menuAction(), closeProject, nullptr, openPng, openModel, nullptr,
+             newPack, openPack, recentMenu->menuAction(), closeProject, nullptr, openPng, openModel, nullptr,
              findChild<QAction *>("saveCommand"), findChild<QAction *>("saveAsCommand"), saveAllAction, saveEditable,
-             updatePng, closeTab, nullptr, exportPack, propertiesAction, review, nullptr, quit})
+             updatePng, closeTab, reopenTabAction, nullptr, exportPack, propertiesAction, review, nullptr, quit})
         if (a)
             file->addAction(a);
         else
@@ -649,14 +700,22 @@ Window::Window(QString p, QString output, QElapsedTimer time)
             statusBar()->showMessage("Project directory does not exist");
             return;
         }
-        if (modelPanel && !modelPanel->confirmClose())
+        if (modelPanel && !modelPanel->confirmClose()) {
+            pathText->setText(project);
             return;
+        }
         for (int i = 0; i < tabs->count(); ++i)
-            if (!confirmClose(dynamic_cast<Canvas *>(tabs->widget(i))))
+            if (!confirmClose(dynamic_cast<Canvas *>(tabs->widget(i)))) {
+                pathText->setText(project);
                 return;
+            }
         persist();
         modelPanel->discardModelRecovery();
         project = QDir(pathText->text()).canonicalPath();
+        closedTabs.clear();
+        updateClosedTabs();
+        if (resourceTools)
+            resourceTools->projectChanged();
         if (fabricTest)
             fabricTest->projectChanged();
         if (mcpService)
@@ -679,15 +738,117 @@ Window::Window(QString p, QString output, QElapsedTimer time)
             removeDocumentTab(0);
         }
         cube->setDocument({});
-        nav = {};
+        beforeAssetSearch.reset();
+        nav = Navigation{.grid = nav.grid, .reverse = nav.reverse};
         indexProject();
+        search->clear();
+        categories->setCurrentIndex(0);
     });
-    tabs = new EditorTabs(newPack, openPack, nullptr, recent);
+    auto editorTabs = new EditorTabs(newPack, openPack, manageRecentAction, recentMenu);
+    tabs = editorTabs;
+    editorTabs->titlesChanged = [this, closeTab] {
+        closeTab->setEnabled(tabs->count() > 0);
+        updateClosedTabs();
+        // Recompute on open/close only. Painting a stroke updates just its own badge.
+        QHash<QString, QList<int>> groups;
+        for (int i = 0; i < tabs->count(); ++i)
+            groups[QFileInfo(tabPath(tabs->widget(i))).fileName()].append(i);
+        for (const auto &indices : std::as_const(groups)) {
+            QStringList paths;
+            for (int i : indices)
+                paths << tabPath(tabs->widget(i));
+            const auto folders = paths.size() > 1 ? distinctFolders(paths) : QStringList{QString()};
+            for (int j = 0; j < indices.size(); ++j) {
+                auto page = tabs->widget(indices[j]);
+                page->setProperty("tabFolder", folders[j]);
+                tabs->setTabText(indices[j], documentTabText(page, paths[j], tabDirty(page)));
+            }
+        }
+    };
     tabs->setObjectName("editorTabs");
     tabs->setDocumentMode(true);
     tabs->setTabsClosable(true);
     tabs->setMovable(true);
     setCentralWidget(tabs);
+    auto bar = tabs->tabBar();
+    bar->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(bar, &QTabBar::customContextMenuRequested, this, [this, bar](QPoint pos) {
+        const QPointer<QWidget> page = tabs->widget(bar->tabAt(pos));
+        const auto absolute = tabPath(page);
+        if (absolute.isEmpty())
+            return;
+        const auto path = project.isEmpty() ? absolute : QDir(project).relativeFilePath(absolute);
+        const bool indexed = model->hasFile(path);
+        QMenu menu(this);
+        auto reveal = menu.addAction("Reveal in Assets");
+        reveal->setObjectName("revealTabInAssets");
+        reveal->setEnabled(indexed);
+        auto related = menu.addAction("Related Assets…");
+        related->setEnabled(indexed);
+        auto linkTexture = linkTextureAction(menu, path, collection);
+        menu.addSeparator();
+        addPathActions(menu, statusBar(), indexed ? path : absolute);
+        menu.addSeparator();
+        auto close = menu.addAction("Close Tab");
+        const auto saved = [this](QWidget *candidate) {
+            if (!candidate || tabDirty(candidate))
+                return false;
+            if (auto canvas = dynamic_cast<Canvas *>(candidate))
+                return !canvas->document->strokeOpen();
+            auto modelTab = dynamic_cast<ModelTab *>(candidate);
+            return modelTab && !modelPanel->authoringModel(modelTab->doc->assetPath());
+        };
+        // Snapshot the pages, not indices. A file may open or change while the menu is up.
+        QList<QPointer<QWidget>> others, right;
+        const int anchor = tabs->indexOf(page);
+        for (int i = tabs->count() - 1; i >= 0; --i) {
+            auto candidate = tabs->widget(i);
+            if (i == anchor || !saved(candidate))
+                continue;
+            others.append(candidate);
+            if (i > anchor)
+                right.append(candidate);
+        }
+        auto closeOthers = menu.addAction(QString("Close Other Saved Tabs (%1)").arg(others.size()));
+        auto closeRight = menu.addAction(QString("Close Saved Tabs to the Right (%1)").arg(right.size()));
+        closeOthers->setEnabled(!others.isEmpty());
+        closeRight->setEnabled(!right.isEmpty());
+        menu.addSeparator();
+        menu.addAction(reopenTabAction);
+        const auto chosen = menu.exec(bar->mapToGlobal(pos));
+        if (!chosen || !page || tabs->indexOf(page) < 0 || tabPath(page) != absolute)
+            return;
+        if (chosen == close)
+            emit tabs->tabCloseRequested(tabs->indexOf(page));
+        else if (chosen == closeOthers || chosen == closeRight) {
+            const auto &targets = chosen == closeRight ? right : others;
+            if (targets.contains(tabs->currentWidget()))
+                tabs->setCurrentWidget(page);
+            // Close from the right so successive Reopen commands restore tab order.
+            for (const auto &target : targets) {
+                const int i = tabs->indexOf(target);
+                if (i < 0 || !saved(target) || (chosen == closeRight && i <= tabs->indexOf(page)))
+                    continue;
+                emit tabs->tabCloseRequested(i);
+                if (target && tabs->indexOf(target) >= 0)
+                    break;
+            }
+        } else if (chosen == related && model->hasFile(path))
+            showRelatedAssets(path);
+        else if (chosen == linkTexture && collection.records.contains(path))
+            createResourceAsset(path);
+        else if (chosen == reveal && model->hasFile(path)) {
+            search->clear();
+            categories->setCurrentIndex(0);
+            nav.selected = path;
+            setDirectory(QFileInfo(path).path());
+            assetsDock->show();
+            assetsDock->raise();
+            auto view = static_cast<QAbstractItemView *>(browser->currentWidget());
+            view->scrollTo(view->currentIndex());
+            view->setFocus();
+        }
+    });
     connect(tabs, &QTabWidget::currentChanged, this, [this] {
         QElapsedTimer selection;
         selection.start();
@@ -699,6 +860,7 @@ Window::Window(QString p, QString output, QElapsedTimer time)
             const auto asset = page->doc->assetPath();
             if (!modelPanel->closeModel(page->doc))
                 return;
+            rememberClosedTab(i);
             removeDocumentTab(i);
             model->applyIndex(browserIndex(), {asset});
             setDirectory(nav.directory);
@@ -706,14 +868,17 @@ Window::Window(QString p, QString output, QElapsedTimer time)
             return;
         }
         auto canvas = dynamic_cast<Canvas *>(tabs->widget(i));
-        if (!confirmClose(canvas))
+        if (!canvas || !confirmClose(canvas))
             return;
+        rememberClosedTab(i);
         recovery->remove(canvas->document->id());
         const bool provisional = !canvas->document->revision().exists;
         const auto path = QDir(project).relativeFilePath(canvas->document->path);
         baselineDocs.remove(canvas->document->id());
         session.close(canvas->document);
         if (provisional) {
+            if (changesets)
+                changesets->discardedDraft(path, canvas->document->instanceId());
             model->applyIndex(browserIndex(), {path});
             setDirectory(nav.directory);
         }
@@ -762,22 +927,6 @@ Window::Window(QString p, QString output, QElapsedTimer time)
     grid->setEditTriggers(QAbstractItemView::NoEditTriggers);
     grid->setLayoutMode(QListView::Batched);
     grid->setBatchSize(100);
-    // With no pack open the tree says so instead of showing an empty well.
-    auto noPack = ui::emptyState("No resource pack open\n\nCreate or open a pack to browse its textures, "
-                                 "models and metadata.", nullptr, "folder");
-    noPack->setObjectName("assetsEmptyState");
-    noPack->setAttribute(Qt::WA_TransparentForMouseEvents);
-    (new QVBoxLayout(tree->viewport()))->addWidget(noPack);
-    const auto updateNoPack = [this, noPack] {
-        noPack->setVisible(project.isEmpty() && proxy->rowCount() == 0);
-        // The folder row (parent button and breadcrumb) only means something inside a pack.
-        if (auto up = findChild<QWidget *>("assetParent"))
-            up->setVisible(!project.isEmpty());
-    };
-    connect(proxy, &QAbstractItemModel::modelReset, noPack, updateNoPack);
-    connect(proxy, &QAbstractItemModel::rowsInserted, noPack, updateNoPack);
-    connect(proxy, &QAbstractItemModel::rowsRemoved, noPack, updateNoPack);
-    QTimer::singleShot(0, noPack, updateNoPack);
     browser = new QStackedWidget;
     browser->addWidget(tree);
     browser->addWidget(grid);
@@ -803,7 +952,7 @@ Window::Window(QString p, QString output, QElapsedTimer time)
     }
     modes->addStretch();
     av->addLayout(modes);
-    auto categories = new QComboBox;
+    categories = new QComboBox;
     categories->setObjectName("assetCategory");
     categories->setAccessibleName("Asset category");
     categories->addItem("Physical folders");
@@ -813,33 +962,89 @@ Window::Window(QString p, QString output, QElapsedTimer time)
     categories->setToolTip("Browse by physical folder or by Minecraft asset category");
     connect(categories, &QComboBox::currentTextChanged, this, [this](const QString &category) {
         model->setCategory(category == "Physical folders" ? QString() : category);
-        proxy->setFilterFixedString(search->text());
-        proxy->invalidate();
-        setDirectory("");
-        tree->expandAll();
+        setDirectory(category == "Physical folders" ? QFileInfo(nav.selected).path() : QString());
     });
     search = new QLineEdit;
     search->setObjectName("assetSearch");
     search->setAccessibleName("Search project assets");
     search->setClearButtonEnabled(true);
     search->setPlaceholderText("Search assets…");
+    search->setToolTip("Find a filename, path or Minecraft ID in the current category. Up and Down move between matches. "
+                       "Enter opens the selection. Esc clears the filter.");
     search->addAction(ui::lineIcon("search"), QLineEdit::LeadingPosition)->setProperty("novaIcon", "search");
     av->addWidget(search);
     av->addWidget(categories);
     connect(search, &QLineEdit::textChanged, this, [this](const QString &query) {
-        nav.query = query;
-        proxy->setFilterFixedString(query);
+        // A filter can make Qt move the current row. Keep the user's actual selection
+        // so clearing the filter returns to the same folder and file.
+        QSignalBlocker a(tree->selectionModel()), b(grid->selectionModel());
+        const QString normalized = QDir::fromNativeSeparators(query.trimmed());
+        if (!normalized.isEmpty() && nav.query.isEmpty())
+            beforeAssetSearch = nav;
+        if (normalized.isEmpty() && beforeAssetSearch) {
+            nav.selected = beforeAssetSearch->selected;
+            nav.directory = beforeAssetSearch->directory;
+            beforeAssetSearch.reset();
+        }
+        nav.query = normalized;
+        if (!nav.query.isEmpty() && model->hasDirectory(nav.selected))
+            nav.selected.clear();
+        const AssetQuery filter(nav.query, project);
+        if (filter.prefix.isEmpty())
+            proxy->setFilterFixedString(filter.term);
+        else
+            proxy->setFilterRegularExpression(QRegularExpression(
+                "^" + QRegularExpression::escape(filter.prefix) + ".*" + QRegularExpression::escape(filter.term),
+                QRegularExpression::CaseInsensitiveOption));
         setDirectory(nav.directory);
+    });
+    auto clearSearch = new QShortcut(QKeySequence(Qt::Key_Escape), search);
+    clearSearch->setContext(Qt::WidgetShortcut);
+    connect(clearSearch, &QShortcut::activated, search, &QLineEdit::clear);
+    connect(search, &QLineEdit::returnPressed, this, [this] {
+        if (nav.query.isEmpty())
+            return;
+        auto view = static_cast<QAbstractItemView *>(browser->currentWidget());
+        const auto match = view->currentIndex();
+        if (match.isValid()) {
+            view->setFocus();
+            syncSelection(match);
+            openAsset(match);
+        }
     });
     auto crumbs = new QHBoxLayout;
     crumbs->setSpacing(ui::SpaceS);
-    auto up = ui::iconButton("parent", "Go to parent folder", "assetParent");
-    up->setAccessibleName("Parent folder");
-    crumbs->addWidget(up);
+    assetParent = ui::iconButton("parent", "Go up one level or choose a parent folder from the menu", "assetParent");
+    assetParent->setAccessibleName("Parent folder");
+    assetParent->setPopupMode(QToolButton::MenuButtonPopup);
+    auto parents = new QMenu(assetParent);
+    parents->setObjectName("assetParents");
+    assetParent->setMenu(parents);
+    crumbs->addWidget(assetParent);
     breadcrumb = new QLabel;
     breadcrumb->setObjectName("assetBreadcrumb");
+    breadcrumb->setTextFormat(Qt::PlainText);
     breadcrumb->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
     crumbs->addWidget(breadcrumb, 1);
+    previousAssetMatch = ui::iconButton("previous", "Previous match (Up)", "previousAssetMatch");
+    nextAssetMatch = ui::iconButton("next", "Next match (Down)", "nextAssetMatch");
+    for (auto button : {previousAssetMatch, nextAssetMatch}) {
+        const int step = button == previousAssetMatch ? -1 : 1;
+        crumbs->addWidget(button);
+        auto key = new QShortcut(QKeySequence(step < 0 ? Qt::Key_Up : Qt::Key_Down), search);
+        key->setContext(Qt::WidgetShortcut);
+        connect(key, &QShortcut::activated, button, &QToolButton::click);
+        connect(button, &QToolButton::clicked, this, [this, step] {
+            if (nav.query.isEmpty())
+                return;
+            auto match = adjacentMatch(proxy, tree->currentIndex(), step);
+            if (!match.isValid())
+                return;
+            nav.selected = match.data(Qt::UserRole).toString();
+            setDirectory(match.parent().data(Qt::UserRole).toString());
+            search->setFocus();
+        });
+    }
     auto sort = new QPushButton("A–Z");
     sort->setObjectName("assetSort");
     sort->setProperty("role", "segment");
@@ -847,10 +1052,35 @@ Window::Window(QString p, QString output, QElapsedTimer time)
     sort->setAccessibleName("Sort order");
     modes->addWidget(sort);
     av->addLayout(crumbs);
-    connect(up, &QPushButton::clicked, this, [this] {
-        auto d = nav.directory;
-        int slash = d.lastIndexOf('/');
-        setDirectory(slash < 0 ? "" : d.left(slash));
+    treeEmpty = ui::emptyState({}, nullptr, "folder");
+    treeEmpty->setObjectName("assetsEmptyState");
+    gridEmpty = ui::emptyState({}, nullptr, "folder");
+    gridEmpty->setObjectName("assetGridEmptyState");
+    for (auto empty : {treeEmpty, gridEmpty})
+        empty->setAttribute(Qt::WA_TransparentForMouseEvents);
+    (new QVBoxLayout(tree->viewport()))->addWidget(treeEmpty);
+    (new QVBoxLayout(grid->viewport()))->addWidget(gridEmpty);
+    connect(proxy, &QAbstractItemModel::modelReset, this, &Window::updateAssetEmptyStates);
+    const auto goUp = [this](const QModelIndex &child) {
+        if (!child.isValid())
+            return;
+        beforeAssetSearch.reset();
+        nav.selected = child.data(Qt::UserRole).toString();
+        setDirectory(child.parent().data(Qt::UserRole).toString());
+    };
+    connect(assetParent, &QToolButton::clicked, this, [this, goUp] { goUp(grid->rootIndex()); });
+    connect(parents, &QMenu::aboutToShow, this, [this, parents, goUp] {
+        parents->clear();
+        for (auto child = grid->rootIndex(); child.isValid(); child = child.parent()) {
+            auto name = child.parent().isValid() ? child.parent().data().toString() : QString("Project");
+            auto target = parents->addAction(ui::lineIcon("folder"), name.replace('&', "&&"));
+            target->setData(child.parent().data(Qt::UserRole));
+            target->setToolTip(target->data().toString());
+            // Retain the child to select it in the destination, even after a sort.
+            connect(target, &QAction::triggered, this, [goUp, index = QPersistentModelIndex(child)] {
+                goUp(index);
+            });
+        }
     });
     connect(sort, &QPushButton::clicked, this, [this, sort] {
         nav.reverse = !nav.reverse;
@@ -863,10 +1093,24 @@ Window::Window(QString p, QString output, QElapsedTimer time)
     slider->setObjectName("thumbnailSize");
     slider->setAccessibleName("Thumbnail size");
     slider->setToolTip("Thumbnail size");
-    slider->setVisible(nav.grid); // only meaningful for the grid
-    av->addWidget(slider);
-    connect(slider, &QSlider::valueChanged, this, [this](int size) {
+    auto thumbnailControls = new QWidget;
+    thumbnailControls->setObjectName("thumbnailControls");
+    auto sizes = new QHBoxLayout(thumbnailControls);
+    sizes->setContentsMargins(0, 0, 0, 0);
+    sizes->setSpacing(ui::SpaceL);
+    auto sizeLabel = ui::hint(QString("%1 px").arg(thumbSize));
+    sizeLabel->setObjectName("thumbnailSizeLabel");
+    sizeLabel->setWordWrap(false);
+    sizeLabel->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    sizeLabel->setMinimumWidth(sizeLabel->fontMetrics().horizontalAdvance("128 px"));
+    sizeLabel->setBuddy(slider);
+    sizes->addWidget(slider, 1);
+    sizes->addWidget(sizeLabel);
+    av->addWidget(thumbnailControls);
+    thumbnailControls->setVisible(nav.grid);
+    connect(slider, &QSlider::valueChanged, this, [this, sizeLabel](int size) {
         thumbSize = size;
+        sizeLabel->setText(QString("%1 px").arg(size));
         grid->setIconSize({size, size});
         grid->setGridSize({size + 28, size + 42});
     });
@@ -893,29 +1137,45 @@ Window::Window(QString p, QString output, QElapsedTimer time)
          {static_cast<QAbstractItemView *>(tree), static_cast<QAbstractItemView *>(grid)}) {
         itemView->setContextMenuPolicy(Qt::CustomContextMenu);
         connect(itemView, &QWidget::customContextMenuRequested, this, [this, itemView](QPoint pos) {
-            auto index = itemView->indexAt(pos);
+            const QPersistentModelIndex index = itemView->indexAt(pos);
             if (!index.isValid())
                 return;
+            const auto source = proxy->mapToSource(index);
+            const auto path = model->pathFor(source);
+            const bool folder = model->isDirectory(source);
             QMenu menu(this);
             auto open = menu.addAction("Open");
             auto related = menu.addAction("Related Assets…");
-            related->setEnabled(!model->isDirectory(proxy->mapToSource(index)));
-            auto copy = menu.addAction("Copy relative path");
+            related->setEnabled(!folder);
+            auto linkTexture = folder ? nullptr : linkTextureAction(menu, path, collection);
+            QAction *draw = nullptr;
+            if (folder && collection.directories.contains(path) && agentTextureFolder(path)) {
+                draw = menu.addAction("Create Pixel Art with Agent…");
+                draw->setObjectName("agentDrawInFolder");
+                draw->setStatusTip("Prepare a new texture in this folder and review the request before sending.");
+            }
+            menu.addSeparator();
+            addPathActions(menu, statusBar(), path, folder);
+            menu.addSeparator();
             auto batchAction = menu.addAction("Batch Process…");
-            auto vanillaAction = addBaselineContextAction(menu, model->pathFor(proxy->mapToSource(index)));
+            auto vanillaAction = addBaselineContextAction(menu, path);
             auto selected = menu.exec(itemView->viewport()->mapToGlobal(pos));
-            if (selected && selected == vanillaAction)
+            if (!selected || !index.isValid())
+                return;
+            if (selected == vanillaAction)
                 triggerBaselineContextAction(vanillaAction);
             if (selected == open)
                 openAsset(index);
             if (selected == related)
-                showRelatedAssets(model->pathFor(proxy->mapToSource(index)));
+                showRelatedAssets(path);
+            if (selected == linkTexture && collection.records.contains(path))
+                createResourceAsset(path);
+            if (selected == draw && collection.directories.contains(path))
+                showAgentSession(path);
             if (selected == batchAction) {
                 syncSelection(index);
                 batchDialog();
             }
-            if (selected == copy)
-                QApplication::clipboard()->setText(model->pathFor(proxy->mapToSource(index)));
         });
     }
     properties = nullptr; // replaced by the structured inspector (Phase 3-B)
@@ -1041,6 +1301,8 @@ Window::Window(QString p, QString output, QElapsedTimer time)
     buildResourceTools(panelsMenu);
     buildAgentChanges(panelsMenu);
     buildSupportMenu();
+    connect(tabs->findChild<QPushButton *>("welcomeGettingStarted"), &QPushButton::clicked,
+            findChild<QAction *>("gettingStartedCommand"), &QAction::trigger);
     setCorner(Qt::BottomLeftCorner, Qt::LeftDockWidgetArea);
     setCorner(Qt::BottomRightCorner, Qt::RightDockWidgetArea);
     resizeDocks({assetsDock, inspectorDock}, {270, 300}, Qt::Horizontal);
@@ -1333,8 +1595,7 @@ void Window::showModelDocument(const std::shared_ptr<mc::ModelEdit> &doc, bool a
 void Window::updateModelTabs() {
     for (int i = 0; i < tabs->count(); ++i)
         if (auto page = dynamic_cast<ModelTab *>(tabs->widget(i))) {
-            tabs->setTabText(i, QFileInfo(page->doc->assetPath()).fileName() +
-                                     (page->doc->modified() ? " ●" : ""));
+            tabs->setTabText(i, documentTabText(page, page->doc->assetPath(), tabDirty(page)));
             tabs->setTabToolTip(i, page->doc->assetPath());
         }
 }
@@ -1345,6 +1606,72 @@ QString Window::tabPath(QWidget *page) const {
     if (auto modelTab = dynamic_cast<ModelTab *>(page))
         return project + '/' + modelTab->doc->assetPath();
     return {};
+}
+
+bool Window::tabDirty(QWidget *page) const {
+    if (auto canvas = dynamic_cast<Canvas *>(page))
+        return documentDirty(*canvas->document) || canvas->hasFloating();
+    if (auto modelTab = dynamic_cast<ModelTab *>(page))
+        return modelTab->doc->modified() || modelTab->doc->previewing();
+    return false;
+}
+
+bool Window::hasSavedSource(const ClosedTab &tab) const {
+    if (QFileInfo(tab.path).isFile())
+        return true;
+    if (tab.model)
+        return false;
+    const auto root = project.isEmpty() ? QFileInfo(tab.path).absolutePath() : project;
+    const auto source = nativeDocumentPath(root, tab.path);
+    return !source.isEmpty() && QFileInfo(source).isFile();
+}
+
+void Window::rememberClosedTab(int index) {
+    auto page = tabs->widget(index);
+    auto canvas = dynamic_cast<Canvas *>(page);
+    const ClosedTab tab{tabPath(page), index, !canvas, canvas && baselineBacked(*canvas->document)};
+    // A discarded, never-saved document has no source to reopen.
+    if (!tab.vanilla && !hasSavedSource(tab))
+        return;
+    closedTabs.prepend(tab);
+    if (closedTabs.size() > 20)
+        closedTabs.removeLast();
+}
+
+void Window::updateClosedTabs() {
+    // Opening a file directly consumes its entry, too.
+    if (!closedTabs.isEmpty()) {
+        QSet<QString> open;
+        for (int i = 0; i < tabs->count(); ++i)
+            open.insert(tabPath(tabs->widget(i)));
+        closedTabs.removeIf([&](const ClosedTab &tab) { return open.contains(tab.path); });
+    }
+    reopenTabAction->setEnabled(!closedTabs.isEmpty());
+    reopenTabAction->setStatusTip(closedTabs.isEmpty() ? QString() : "Reopen " + closedTabs.first().path);
+}
+
+void Window::reopenClosedTab() {
+    while (!closedTabs.isEmpty()) {
+        const auto tab = closedTabs.takeFirst();
+        const auto asset = QDir(project).relativeFilePath(tab.path);
+        if (!hasSavedSource(tab)) {
+            if (!tab.vanilla || !baselineCandidate(tab.path))
+                continue;
+            updateClosedTabs();
+            openBaselineTexture(asset, true, tab.position);
+            return;
+        }
+        updateClosedTabs();
+        if (tab.model)
+            openModelAsset(asset);
+        else
+            openTexture(tab.path);
+        if (tabPath(tabs->currentWidget()) == tab.path)
+            tabs->tabBar()->moveTab(tabs->currentIndex(), std::min(tab.position, tabs->count() - 1));
+        return;
+    }
+    updateClosedTabs();
+    statusBar()->showMessage("The closed files are no longer available.", 5000);
 }
 
 void Window::removeDocumentTab(int index) {
@@ -1461,6 +1788,7 @@ void Window::indexProject() {
         indexBusy = false;
         if (!index.error.isEmpty()) {
             statusBar()->showMessage(index.error);
+            updateAssetEmptyStates();
             return;
         }
         collection = std::move(index);
@@ -1510,24 +1838,58 @@ void Window::indexProject() {
         return std::pair{std::move(index), t.nsecsElapsed() / 1e6};
     }));
 }
+void Window::updateAssetEmptyStates() {
+    breadcrumb->setVisible(!project.isEmpty());
+    assetParent->setVisible(!project.isEmpty() && categories->currentIndex() == 0);
+    assetParent->setEnabled(grid->rootIndex().isValid());
+    const bool noTree = proxy->rowCount() == 0;
+    const bool noGrid = proxy->rowCount(grid->rootIndex()) == 0;
+    for (auto button : {previousAssetMatch, nextAssetMatch}) {
+        button->setVisible(!project.isEmpty() && !nav.query.isEmpty());
+        button->setEnabled(!noTree);
+    }
+    treeEmpty->setVisible(noTree);
+    gridEmpty->setVisible(noGrid);
+    if (!noTree && !noGrid)
+        return;
+    const QString message = project.isEmpty() ? "No resource pack open\n\nCreate or open a pack to browse its textures, models and metadata."
+                          : indexBusy && collection.files.isEmpty() ? "Indexing assets…"
+                          : !nav.query.isEmpty() ? "No matching assets\n\nClear the search or try a different category."
+                          : categories->currentIndex() ? "No assets in this category\n\nChoose another category or browse physical folders."
+                                                       : "This folder is empty.";
+    treeEmpty->setText(message);
+    gridEmpty->setText(message);
+}
 void Window::setDirectory(QString d) {
     nav.directory = d == "." ? QString() : std::move(d);
     if (baseline.index ? !model->hasDirectory(nav.directory) : !collection.directories.contains(nav.directory))
         nav.directory.clear();
     QSignalBlocker a(tree->selectionModel()), b(grid->selectionModel());
     auto index = proxy->mapFromSource(model->indexFor(nav.directory));
+    auto selected = proxy->mapFromSource(model->indexFor(nav.selected));
+    if (!nav.query.isEmpty() && !selected.isValid()) {
+        // Recursive filtering leaves a chain of parent folders. Reveal the first
+        // match in both views without replacing the user's saved navigation.
+        selected = adjacentMatch(proxy);
+        index = selected.parent();
+        nav.selected = selected.data(Qt::UserRole).toString();
+        nav.directory = index.data(Qt::UserRole).toString();
+    }
     tree->setRootIndex({});
     grid->setRootIndex(index);
-    breadcrumb->setText(nav.directory.isEmpty() ? "Project" : QFileInfo(nav.directory).fileName());
-    breadcrumb->setToolTip(nav.directory);
-    auto selected = proxy->mapFromSource(model->indexFor(nav.selected));
+    const auto folder = index.data(Qt::UserRole).toString();
+    breadcrumb->setText(categories->currentIndex() ? categories->currentText()
+                        : folder.isEmpty() ? QString("Project") : QFileInfo(folder).fileName());
+    breadcrumb->setToolTip(folder);
+    updateAssetEmptyStates();
+    grid->setCurrentIndex(selected.parent() == index ? selected : QModelIndex{});
     if (selected.isValid()) {
         for (auto parent = selected.parent(); parent.isValid(); parent = parent.parent())
             tree->expand(parent);
         tree->setCurrentIndex(selected);
-        grid->setCurrentIndex(selected);
         tree->scrollTo(selected);
-    }
+    } else
+        tree->setCurrentIndex({});
 }
 void Window::setMode(bool g) {
     nav.grid = g;
@@ -1535,27 +1897,20 @@ void Window::setMode(bool g) {
     for (auto button : assetsDock->findChildren<QPushButton *>())
         if (button->text() == "Tree" || button->text() == "Grid")
             button->setChecked((button->text() == "Grid") == g);
-    if (auto slider = assetsDock->findChild<QSlider *>("thumbnailSize"))
-        slider->setVisible(g);
-    auto selected = proxy->mapFromSource(model->indexFor(nav.selected));
-    QSignalBlocker a(tree->selectionModel()), b(grid->selectionModel());
-    if (selected.isValid()) {
-        for (auto parent = selected.parent(); parent.isValid(); parent = parent.parent())
-            tree->expand(parent);
-        tree->setCurrentIndex(selected);
-        grid->setCurrentIndex(selected);
-        tree->scrollTo(selected);
-    }
+    assetsDock->findChild<QWidget *>("thumbnailControls")->setVisible(g);
+    setDirectory(nav.directory);
 }
 void Window::syncSelection(const QModelIndex &index) {
     if (!index.isValid())
         return;
+    beforeAssetSearch.reset();
     auto source = proxy->mapToSource(index);
     nav.selected = model->pathFor(source);
     auto directory = model->isDirectory(source) ? nav.selected : QFileInfo(nav.selected).path();
     setDirectory(directory == "." ? "" : directory);
 }
 void Window::openAsset(const QModelIndex &index) {
+    beforeAssetSearch.reset();
     auto source = proxy->mapToSource(index);
     if (model->isDirectory(source))
         setDirectory(model->pathFor(source));
@@ -1654,7 +2009,7 @@ void Window::refresh() {
     viewportStage.start();
     if (canvas) {
         cube->setDocument(canvas->document);
-        tabs->setTabText(tabs->indexOf(canvas), documentTabText(*canvas->document, documentDirty(*canvas->document)));
+        tabs->setTabText(tabs->indexOf(canvas), documentTabText(canvas, canvas->document->path, tabDirty(canvas)));
         // The badges explain themselves on hover.
         tabs->setTabToolTip(tabs->indexOf(canvas),
                             canvas->document->path +
@@ -1906,18 +2261,35 @@ void Window::persist() {
                                                         : "Workspace save failed");
     updateRecent();
 }
+void Window::manageRecent(QString missing) {
+    const auto previous = preferences.recentProjects;
+    const auto chosen = recentPacksDialog(this, preferences.recentProjects, project, missing);
+    if (previous != preferences.recentProjects)
+        updateRecent();
+    if (!chosen.isEmpty()) {
+        pathText->setText(chosen);
+        emit pathText->returnPressed();
+    }
+}
 void Window::updateRecent() {
     if (!recentMenu)
         return;
     recentMenu->clear();
-    for (const auto &path : preferences.recentProjects.mid(0, 10)) {
-        auto a = recentMenu->addAction(path);
+    preferences.recentProjects = preferences.recentProjects.mid(0, 10);
+    for (const auto &path : std::as_const(preferences.recentProjects)) {
+        auto a = recentMenu->addAction(QString(path).replace('&', "&&"));
         a->setProperty("recentPackPath", path);
         connect(a, &QAction::triggered, this, [this, path] {
+            if (!QFileInfo(path).isDir()) {
+                manageRecent(path);
+                return;
+            }
             pathText->setText(path);
             emit pathText->returnPressed();
         });
     }
+    recentMenu->addSeparator();
+    recentMenu->addAction(manageRecentAction);
     recentMenu->setEnabled(!preferences.recentProjects.isEmpty());
 }
 void Window::restore() {

@@ -8,6 +8,7 @@
 
 namespace nova::mcp {
 bool logicalAsset(const QString &path);
+QString creationAssetPath(const QString &nameSpace, const QString &logical, bool model);
 
 // Why a destination is or is not vacant. Missing, Denied and Unsafe name the first folder (or the
 // file itself) that failed; Unsafe covers links, junctions, non-folders and escaped or invalid paths.

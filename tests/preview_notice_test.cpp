@@ -109,6 +109,22 @@ class PreviewNoticeTests : public QObject {
         QVERIFY(notice()->property("elided").toBool());
         QVERIFY(notice()->text().startsWith("No Minecraft model"));
     }
+    void compactNoticeKeepsTheFullExplanationAccessible() {
+        const QString compact = "No Minecraft model · Flat texture preview. Hover for details.";
+        cube->resize(640, 120);
+        cube->setNotice(shortReason, compact);
+        QTRY_COMPARE(notice()->text(), compact);
+        QCOMPARE(notice()->accessibleName(), shortReason);
+        QCOMPARE(cube->toolTip(), shortReason);
+        QCOMPARE(cube->accessibleDescription(), shortReason);
+        cube->resize(640, 360);
+        QTRY_VERIFY(!notice()->property("elided").toBool());
+        QVERIFY(notice()->text().contains("No model in the resource pack"));
+        cube->resize(640, 120);
+        QTRY_COMPARE(notice()->text(), compact);
+        cube->setNotice(shortReason);
+        QVERIFY(!notice()->text().contains("Hover for details"));
+    }
     void followsResizesAndClears() {
         show({640, 360}, longReason);
         const int large = notice()->height();

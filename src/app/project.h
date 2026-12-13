@@ -34,6 +34,7 @@ struct Project {
     static bool exportMinecraft(const QString &root, const QString &destination,
                                 QString *error = nullptr);
     static QString validateMetadata(const QByteArray &bytes);
+    static QString validateCreationFields(const QString &destination, const QString &name, const QString &nameSpace);
     bool saveMetadata(const QByteArray &bytes, QString *error);
     static bool create(const QString &destination, const QString &name, const GameVersion &version,
                        const QString &description, const QString &nameSpace, const QString &icon,

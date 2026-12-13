@@ -783,8 +783,8 @@ void ModelPanel::choices() {
                             : QString("Model shown in the 3D preview"));
     syncing = false;
 }
-void ModelPanel::showFallback(const QString &notice, const QString &details) {
-    cube->setNotice(notice);
+void ModelPanel::showFallback(const QString &notice, const QString &details, const QString &compact) {
+    cube->setNotice(notice, compact);
     diagnostics->setText(notice + (details.isEmpty() ? QString() : "\n" + details));
     diagnostics->setToolTip(notice);
 }
@@ -983,7 +983,8 @@ void ModelPanel::rebuild() {
             const auto reason = fallbackReason.isEmpty() ? QString("No model chosen") : fallbackReason;
             showFallback("No Minecraft model · " + reason + ".\nShowing the texture flat; this is not a model render.",
                          library ? QString("Choose a model above, or add one to the pack or the resource stack.")
-                                 : QString());
+                                 : QString(),
+                         "No Minecraft model · Flat texture preview. Hover for details.");
             mesh.reset(); // no faces/UV inspection for the fallback square
         }
         overlay();

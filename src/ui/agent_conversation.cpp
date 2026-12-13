@@ -3,11 +3,15 @@
 #include "theme.h"
 #include <QAbstractTextDocumentLayout>
 #include <QFrame>
+#include <QGridLayout>
 #include <QHBoxLayout>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLabel>
+#include <QPainter>
+#include <QPlainTextEdit>
+#include <QPushButton>
 #include <QRegularExpression>
 #include <QScrollBar>
 #include <QTextBlock>
@@ -417,6 +421,170 @@ void AgentConversation::addContent(Speaker speaker, const QJsonObject &content) 
     const auto summary = contentSummary(content);
     if (!summary.isEmpty())
         add(speaker, "\n\n" + (speaker == Speaker::Agent ? '*' + markdownLiteral(summary) + '*' : summary) + "\n\n");
+}
+
+static QPixmap pixelPreview(const QImage &pixels, int side) {
+    QPixmap preview(side, side);
+    QPainter painter(&preview);
+    painter.fillRect(preview.rect(), ui::checkerBrush(side < 64 ? 4 : 8));
+    QRect rect({}, pixels.size().scaled(preview.size(), Qt::KeepAspectRatio).expandedTo({1, 1}));
+    rect.moveCenter(preview.rect().center());
+    painter.drawImage(rect, pixels);
+    painter.end();
+    return preview;
+}
+
+AgentConversation::ArtworkActions AgentConversation::showArtwork(const QImage &pixels, const QString &path,
+                                                                  ArtworkState state, const OverlayPreview *overlay) {
+    finishMessage();
+    auto card = new QFrame(widget());
+    card->setObjectName("acpArtwork");
+    auto row = new QBoxLayout(overlay ? QBoxLayout::TopToBottom : QBoxLayout::LeftToRight, card);
+    auto image = new QLabel;
+    image->setAccessibleName("Pixel art preview");
+    const bool created = state == ArtworkState::Saved || state == ArtworkState::Draft;
+    image->setObjectName(created ? "acpCreatedTexture" : "acpArtworkPreview");
+    image->setPixmap(pixelPreview(pixels, 112));
+    if (!overlay)
+        row->addWidget(image);
+    auto detail = new QVBoxLayout;
+    detail->addWidget(plainLabel(path, card, "strong"));
+    if (overlay) {
+        auto comparison = new QGridLayout;
+        auto column = [&](int index, QLabel *picture, const QString &title) {
+            picture->setAccessibleName(title + " · " + path);
+            comparison->addWidget(picture, 0, index, Qt::AlignCenter);
+            comparison->addWidget(plainLabel(title, card, "hint"), 1, index, Qt::AlignCenter);
+        };
+        column(1, image, "Overlay");
+        if (!overlay->after.isNull()) {
+            auto before = new QLabel(card);
+            before->setObjectName("acpOverlayBefore");
+            before->setPixmap(pixelPreview(overlay->before, 112));
+            column(0, before, "Before");
+            auto after = new QLabel(card);
+            after->setObjectName("acpOverlayAfter");
+            after->setPixmap(pixelPreview(overlay->after, 112));
+            column(2, after, "Result");
+        }
+        detail->addLayout(comparison);
+        if (!overlay->problem.isEmpty())
+            detail->addWidget(plainLabel(overlay->problem, card, "strong"));
+    }
+    detail->addWidget(plainLabel(QString("%1 × %2 px · %3").arg(pixels.width()).arg(pixels.height())
+        .arg(state == ArtworkState::Saved ? "Saved in pack" : state == ArtworkState::Draft ? "Unsaved draft" :
+             overlay ? (state == ArtworkState::ReadOnly ? "Read-only overlay" :
+                        overlay->clipped ? "Selection only · Unsaved when applied" : "Overlay preview · Unsaved when applied") :
+             state == ArtworkState::Preview ? "Preview only" : "Read-only preview"), card, "hint"));
+    auto open = new QPushButton(state == ArtworkState::Saved ? "Create set…" :
+                                state == ArtworkState::Draft ? "Show in editor" :
+                                overlay ? "Apply to layer" : "Open as draft", card);
+    if (overlay)
+        open->setToolTip("Paint over the original active layer, clipped to the selection. Undo in one step.");
+    open->setObjectName(created ? "acpCreatedTextureAction" : "acpArtworkOpen");
+    open->setAutoDefault(false);
+    open->setVisible(state != ArtworkState::ReadOnly);
+    auto actions = new QHBoxLayout;
+    auto variant = new QPushButton("Make variant…", card);
+    variant->setObjectName("acpArtworkVariant");
+    variant->setAutoDefault(false);
+    actions->addWidget(open);
+    QPushButton *upgrade = nullptr;
+    if (!overlay && state == ArtworkState::ReadOnly) {
+        upgrade = new QPushButton("Use with editing…", card);
+        upgrade->setObjectName("acpUseDrawingWithEditing");
+        upgrade->setAutoDefault(false);
+        upgrade->setToolTip("Allow agent editing and keep this preview. You can then open a draft or create a set.");
+        actions->addWidget(upgrade);
+    }
+    QPushButton *createSet = nullptr;
+    if (!overlay && state == ArtworkState::Preview) {
+        createSet = new QPushButton("Create set…", card);
+        createSet->setAutoDefault(false);
+        createSet->setObjectName("acpSetFromPreview");
+        createSet->setToolTip("Review a new PNG, matching model and blockstate or item definition before creating files.");
+        actions->addWidget(createSet);
+    }
+    actions->addWidget(variant);
+    actions->addStretch();
+    detail->addLayout(actions);
+    row->addLayout(detail, 1);
+    append(card);
+    return {open, variant, createSet, upgrade};
+}
+
+QPushButton *AgentConversation::showArtworkError(const QString &error, const QString &reply) {
+    finishMessage();
+    auto card = new QFrame(widget());
+    card->setObjectName("acpArtworkError");
+    auto body = new QVBoxLayout(card);
+    body->addWidget(plainLabel("Couldn’t preview the drawing", card, "strong"));
+    body->addWidget(plainLabel(agentDisplayText(error, 600), card));
+    auto actions = new QHBoxLayout;
+    body->addLayout(actions);
+    auto revise = new QPushButton("Revise request", card);
+    revise->setObjectName("acpReviseDrawing");
+    revise->setAutoDefault(false);
+    actions->addWidget(revise);
+    if (!reply.isEmpty()) {
+        auto text = new QPlainTextEdit(card);
+        text->setObjectName("acpDrawingReply");
+        text->setAccessibleName("Drawing reply");
+        text->setReadOnly(true);
+        text->setPlainText(agentDisplayText(reply));
+        text->setFixedHeight(text->fontMetrics().lineSpacing() * 5 + 12);
+        auto toggle = disclosure(reply.size() > 4000 ? "Reply excerpt" : "Agent reply", card, text);
+        toggle->setObjectName("acpShowDrawingReply");
+        actions->addWidget(toggle);
+        body->addWidget(text);
+    }
+    actions->addStretch();
+    append(card);
+    return revise;
+}
+
+QList<QPushButton *> AgentConversation::showTextureChanges(const QList<TextureChange> &changes) {
+    if (changes.isEmpty())
+        return {};
+    finishMessage();
+    auto card = new QFrame(widget());
+    card->setObjectName("acpTextureChanges");
+    auto grid = new QGridLayout(card);
+    grid->addWidget(plainLabel("Before", card, "hint"), 0, 0, Qt::AlignCenter);
+    grid->addWidget(plainLabel("After", card, "hint"), 0, 1, Qt::AlignCenter);
+    grid->addWidget(plainLabel(changes.size() == 1 ? QString("Texture change") :
+        QString("%1 textures changed").arg(changes.size()), card, "strong"), 0, 2, 1, 2);
+    grid->setColumnStretch(2, 1);
+    QList<QPushButton *> actions;
+    // A short snapshot of the review group. The full set remains available in Agent Changes.
+    for (const auto &change : changes) {
+        const int row = int(actions.size()) + 1;
+        if (row > 4) {
+            grid->addWidget(plainLabel(QString("See %1 more in Review changes.").arg(changes.size() - 4),
+                                       card, "hint"), row, 0, 1, 4);
+            break;
+        }
+        auto tile = [&](const QImage &pixels, int column) {
+            auto picture = new QLabel(card);
+            picture->setPixmap(pixelPreview(pixels, 48));
+            picture->setAccessibleName((column ? "After edits to " : "Before edits to ") + change.path);
+            grid->addWidget(picture, row, column, Qt::AlignCenter);
+        };
+        tile(change.before, 0);
+        tile(change.after, 1);
+        auto label = plainLabel(change.path, card);
+        label->setToolTip(change.path);
+        grid->addWidget(label, row, 2);
+        auto review = new QPushButton("Review…", card);
+        review->setObjectName("acpReviewTexture");
+        review->setAutoDefault(false);
+        review->setAccessibleName("Review changes to " + change.path);
+        review->setToolTip("Open the latest comparison in Agent Changes.");
+        grid->addWidget(review, row, 3);
+        actions.append(review);
+    }
+    append(card);
+    return actions;
 }
 
 void AgentConversation::flush() {

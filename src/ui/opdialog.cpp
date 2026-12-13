@@ -337,6 +337,18 @@ OperationDialog::OperationDialog(DocumentSession *s, std::shared_ptr<Document> d
     applyButton->setDefault(true);
     buttons->addWidget(previewToggle);
     buttons->addStretch();
+    batchButton = new QPushButton("Use in batch…");
+    batchButton->setObjectName("operationBatch");
+    batchButton->setAutoDefault(false);
+    batchButton->hide();
+    buttons->addWidget(batchButton);
+    connect(batchButton, &QPushButton::clicked, this, [this] {
+        ++generation;
+        debounce->stop();
+        if (cancel)
+            cancel->store(true);
+        done(UseInBatch);
+    });
     buttons->addWidget(reset);
     buttons->addWidget(cancelButton);
     buttons->addWidget(applyButton);
@@ -470,6 +482,9 @@ OperationDialog::OperationDialog(DocumentSession *s, std::shared_ptr<Document> d
     resize(760, 520);
     emit operations->currentIndexChanged(0);
 }
+void OperationDialog::offerBatch() {
+    batchButton->show();
+}
 OperationDialog::~OperationDialog() {
     if (cancel)
         cancel->store(true);
@@ -493,6 +508,7 @@ ops::Context OperationDialog::context() const {
 void OperationDialog::schedule() {
     ++generation; // stale previews are rejected by generation
     applyButton->setEnabled(false);
+    batchButton->setEnabled(false);
     if (cancel)
         cancel->store(true);
     debounce->start();
@@ -542,6 +558,14 @@ void OperationDialog::compute() {
                     return;
                 }
                 applyButton->setEnabled(true);
+                const bool mapLayer = (spec.id == "normal_map" && spec.params["source"].toString().endsWith("layer")) ||
+                                      (spec.id == "directional_shading" && spec.params["height_source"].toString().endsWith("layer"));
+                const bool independent = !mapLayer && !shadingLayer && !opInfo->generator && opInfo->category != "Fill";
+                batchButton->setEnabled(independent);
+                batchButton->setToolTip(mapLayer ? "Choose Luminance or Alpha bevel to process other textures."
+                    : shadingLayer ? "Choose Modify pixels to use this shading in a batch."
+                    : independent ? "Start a batch with these settings. Uses saved textures without the current selection."
+                    : "This operation needs the current canvas.");
                 result = r.image;
                 resultParams = spec.params;
                 readyGeneration = gen;

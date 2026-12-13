@@ -149,6 +149,24 @@ class ChangesetTest : public QObject {
         QCOMPARE(queue->undoGroups(), 1);
     }
 
+    void newDraftDoesNotBlockUndoOfExistingTextures() {
+        QString error;
+        queue->begin("ACP", {});
+        auto draft = DocumentSession::newRaster(root + '/' + D, solid(Qt::blue), "Pixel art", 1, 1, false, &error);
+        QVERIFY2(draft && session.adopt(draft), qPrintable(error));
+        queue->afterEdit(D, "nova.texture.create_png", {}, true);
+        agentPaints(a, A, Qt::yellow);
+        QCOMPARE(queue->acceptAll(), 2);
+        QVERIFY(queue->apply());
+        QVERIFY2(queue->undo(&error), qPrintable(error));
+        QCOMPARE(a->image.pixel(0, 0), QColor(Qt::red).rgba());
+        QCOMPARE(draft->image.pixel(0, 0), QColor(Qt::blue).rgba());
+        QVERIFY(draft->modified());
+        QVERIFY(!QFileInfo::exists(root + '/' + D));
+        QVERIFY(queue->redo());
+        QCOMPARE(a->image.pixel(0, 0), QColor(Qt::yellow).rgba());
+    }
+
     void appliedChangesetUndoesAndRedoesAsOneGroup() {
         const auto originalC = read(root + '/' + C);
         const auto agentC = png(Qt::black);
